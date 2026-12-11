@@ -1,0 +1,155 @@
+/**
+ * The periodic refresh both monitors share.
+ *
+ * A monitor is inert until `start(ctx)`; it then refreshes once immediately, renders the result, and
+ * schedules the same refresh every `intervalMs` with a timer that is `unref()`d so the monitor never
+ * keeps the process alive. `stop()` cancels the timer and clears the status and widget lines. Any
+ * failure of the refresh becomes a single "no disponible" line: the monitor stays active and the
+ * session is never broken.
+ */
+
+export interface MonitorUI {
+	notify(message: string, level?: "info" | "warning" | "error"): void
+	setStatus(key: string, text: string | undefined): void
+	setWidget(key: string, lines: string[] | undefined): void
+}
+
+/** The part of `ExtensionCommandContext` a monitor reads. */
+export interface MonitorContext {
+	ui: MonitorUI
+	cwd: string
+	sessionManager?: {
+		getSessionDir?(): string
+		getCwd?(): string
+	}
+}
+
+export interface MonitorTimer {
+	unref?(): void
+}
+
+export interface MonitorTimers {
+	setInterval(callback: () => void, ms: number): MonitorTimer
+	clearInterval(handle: MonitorTimer): void
+}
+
+export const nodeTimers: MonitorTimers = {
+	setInterval(callback, ms) {
+		return setInterval(callback, ms)
+	},
+	clearInterval(handle) {
+		clearInterval(handle as ReturnType<typeof setInterval>)
+	},
+}
+
+export interface MonitorOptions<Ctx extends MonitorContext> {
+	/** Command name; also the status and widget key. */
+	key: string
+	intervalMs: number
+	refresh(ctx: Ctx): Promise<string[]>
+	timers?: MonitorTimers
+}
+
+export interface Monitor<Ctx extends MonitorContext> {
+	start(ctx: Ctx): Promise<void>
+	stop(): void
+}
+
+/** First non-empty line of a message: everything shown to the human stays on one line. */
+export function firstLine(text: string): string {
+	return (
+		text
+			.split("\n")
+			.map((line) => line.trim())
+			.find((line) => line.length > 0) ?? ""
+	)
+}
+
+/** The cause of a thrown value as a single line. */
+export function errorCause(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error)
+	return firstLine(message) || "causa desconocida"
+}
+
+/** `pr-monitor · no disponible: <cause>`, the one line every failure degrades to. */
+export function degradedLine(key: string, cause: string): string {
+	return `${key} · no disponible: ${firstLine(cause) || "causa desconocida"}`
+}
+
+export function createMonitor<Ctx extends MonitorContext>(options: MonitorOptions<Ctx>): Monitor<Ctx> {
+	const timers = options.timers ?? nodeTimers
+	let current: Ctx | undefined
+	let lastUI: MonitorUI | undefined
+	let timer: MonitorTimer | undefined
+	let generation = 0
+	let refreshing = false
+
+	function render(ctx: Ctx, lines: string[]): void {
+		const shown = lines.length > 0 ? lines : [degradedLine(options.key, "sin datos")]
+		try {
+			ctx.ui.setStatus(options.key, shown[0])
+			ctx.ui.setWidget(options.key, shown.length > 1 ? shown.slice(1) : undefined)
+		} catch {
+			// A broken UI is not worth breaking the session over.
+		}
+	}
+
+	async function refresh(ctx: Ctx): Promise<void> {
+		if (refreshing) return
+		refreshing = true
+		const mine = generation
+		let lines: string[]
+		try {
+			lines = await options.refresh(ctx)
+		} catch (error) {
+			lines = [degradedLine(options.key, errorCause(error))]
+		} finally {
+			refreshing = false
+		}
+		// `off` while the refresh was in flight: neither render nor schedule.
+		if (mine !== generation || current !== ctx) return
+		render(ctx, lines)
+	}
+
+	function schedule(ctx: Ctx): void {
+		timer = timers.setInterval(() => {
+			void refresh(ctx)
+		}, options.intervalMs)
+		timer.unref?.()
+	}
+
+	async function start(ctx: Ctx): Promise<void> {
+		if (current !== undefined) return
+		current = ctx
+		lastUI = ctx.ui
+		generation += 1
+		const mine = generation
+		await refresh(ctx)
+		if (mine !== generation || current !== ctx) return
+		schedule(ctx)
+	}
+
+	function stop(): void {
+		generation += 1
+		current = undefined
+		refreshing = false
+		if (timer !== undefined) {
+			timers.clearInterval(timer)
+			timer = undefined
+		}
+		const ui = lastUI
+		lastUI = undefined
+		if (ui === undefined) return
+		try {
+			ui.setStatus(options.key, undefined)
+			ui.setWidget(options.key, undefined)
+		} catch {
+			// Same reason as above: clearing status must not throw into the session.
+		}
+	}
+
+	return {
+		start,
+		stop,
+	}
+}

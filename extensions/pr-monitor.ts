@@ -1,0 +1,75 @@
+/**
+ * Pull Request Monitor extension
+ *
+ * `/pr-monitor on` shows the open pull requests of the Git repository of the current directory —
+ * number, title and check state — refreshed every 60 s in the footer status line and as a widget above
+ * the editor. `/pr-monitor off` stops the timer and clears both lines.
+ *
+ * `gh pr list --json number,title,statusCheckRollup` runs per refresh with a timeout; nothing is
+ * written to the repository. A missing `gh`, an unauthenticated `gh`, a directory that is not a Git
+ * repository or an unexpected payload degrades to a single "no disponible" line carrying the cause,
+ * with the monitor left active. Activation is per session and never persisted.
+ */
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import { parseMonitorArgument } from "./lib/command.ts"
+import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
+import { defaultExec, type Exec } from "./lib/exec.ts"
+import {
+	createMonitor,
+	type MonitorContext,
+	type MonitorTimers,
+} from "./lib/monitor.ts"
+import { loadPullRequests, PR_INTERVAL_MS } from "./lib/prs.ts"
+
+export const COMMAND = "pr-monitor"
+export const INTERVAL_ENV = "GS_MONITOR_PR_INTERVAL_MS"
+
+export interface PrMonitorDeps {
+	env?: MonitorEnv
+	exec?: Exec
+	timers?: MonitorTimers
+}
+
+export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
+	const env = deps.env ?? process.env
+	const exec = deps.exec ?? defaultExec
+	const intervalMs = readIntervalMs(env, INTERVAL_ENV, PR_INTERVAL_MS)
+
+	const monitor = createMonitor<MonitorContext>({
+		key: COMMAND,
+		intervalMs,
+		timers: deps.timers,
+		refresh: async (ctx) => loadPullRequests({ cwd: ctx.cwd, exec, command: COMMAND }),
+	})
+
+	pi.registerCommand(COMMAND, {
+		description:
+			"Muestra los pull requests abiertos del repositorio del directorio actual con el estado de sus checks. Uso: /pr-monitor on|off.",
+		handler: async (args, ctx) => {
+			const parsed = parseMonitorArgument(COMMAND, args)
+			if ("usage" in parsed) {
+				ctx.ui.notify(parsed.usage, "warning")
+				return
+			}
+			if (parsed.action === "on") {
+				await monitor.start(ctx)
+				ctx.ui.notify(`pr-monitor activado (refresco cada ${seconds(intervalMs)}).`, "info")
+				return
+			}
+			monitor.stop()
+			ctx.ui.notify("pr-monitor desactivado.", "info")
+		},
+	})
+
+	// The session runtime is torn down on quit, /reload, /new and /resume: never leave a timer behind.
+	pi.on("session_shutdown", () => {
+		monitor.stop()
+	})
+}
+
+export default prMonitor
+
+function seconds(ms: number): string {
+	return `${Math.round(ms / 1000)} s`
+}

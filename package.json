@@ -1,0 +1,27 @@
+{
+  "name": "gs-monitor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/session-monitor.ts",
+      "./extensions/pr-monitor.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "node --test tests/"
+  },
+  "description": "Pi package with two independent gentle-shell monitors: /session-monitor on counts the Pi sessions with recent activity (project and last-activity time) and /pr-monitor on lists the open pull requests of the current directory's repository with their check state. Both poll in the background, degrade to a one-line status with the cause, and never persist their activation.",
+  "author": "Sebastián Díaz (https://github.com/sdiazbarraza)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  }
+}
