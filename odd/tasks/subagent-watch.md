@@ -25,7 +25,7 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 - T1 · S1-S7 · gentle-ai-worker · `e25c44c` `feat(monitor): watch subagent tasks and report stalled ones` · edición en `extensions/`, `tests/`, `README.md`.
 - T2 · S8-S11 y S13 · gentle-ai-worker · `cc5991c` `feat(monitor): report session state across worktrees and pending questions` · edición en `extensions/`, `tests/`, `README.md`, `package.json`.
 - T3 · S12 · gentle-ai-worker · `415d575` `feat(monitor): add /gs-monitor on|off aggregator` · edición en `extensions/`, `tests/`, `README.md`, `package.json`.
-- T4 · S14 · gentle-ai-worker · `feat(monitor): report only persona sessions` · edición en `extensions/`, `tests/`, `README.md`; entregado, 160 tests en verde, commit pendiente del spot check.
+- T4 · S14 · gentle-ai-worker · `03cdd87` `feat(monitor): report only persona sessions` · edición en `extensions/`, `tests/`, `README.md`; 160 tests en verde y spot check propio con exit 0.
 
 ## Log
 
@@ -45,3 +45,5 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 - L14 (decisión del orquestador): el trabajo previo sin commitear (kitty tabs, `prompt-autoanswer`) se capturó aparte en `841e32a` en vez de barrerse dentro de un commit de tarea.
 - L15 (verbatim): «gs-monitor, debe utilizar a las sesiones que estan creadas para session-persona, se entiende?»
 - L16 (decisión del orquestador): se interpreta como identificar y vigilar las sesiones que llevan entrada de persona en el store, con la persona como nombre visible, y resumir el resto en una línea; pendiente de que el humano lo confirme.
+- L17 (verbatim): «si solo debe buscar las sesiones que tengan session-persona»
+- L18 (decisión del humano): el filtro es excluyente: solo sesiones con persona, nada más, ni contadas; T4 entregado en `03cdd87`.
