@@ -21,9 +21,9 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 
 ## Tasks
 
-- T1 · S1-S7 · gentle-ai-worker · `feat(monitor): cancel stalled subagent tasks and report their state` · edición en `extensions/`, `tests/`, `README.md`.
-- T2 · S8-S11 y S13 · gentle-ai-worker · `feat(monitor): report session state across worktrees and surface pending questions` · edición en `extensions/`, `tests/`, `README.md`, `package.json`; espera a T1 porque toca los mismos archivos.
-- T3 · S12 · gentle-ai-worker · `feat(monitor): add /gs-monitor on|off entry point` · edición en `extensions/`, `tests/`, `README.md`; espera a T2.
+- T1 · S1-S7 · gentle-ai-worker · `e25c44c` `feat(monitor): watch subagent tasks and report stalled ones` · edición en `extensions/`, `tests/`, `README.md`.
+- T2 · S8-S11 y S13 · gentle-ai-worker · `cc5991c` `feat(monitor): report session state across worktrees and pending questions` · edición en `extensions/`, `tests/`, `README.md`, `package.json`.
+- T3 · S12 · gentle-ai-worker · `415d575` `feat(monitor): add /gs-monitor on|off aggregator` · edición en `extensions/`, `tests/`, `README.md`, `package.json`.
 
 ## Log
 
@@ -39,3 +39,5 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 - L10 (decisión del orquestador): T1 entregado (`/subagent-watch`, 117 tests en verde) salvo que la extensión no puede cancelar subagentes: eso queda como acción del orquestador, con la secuencia exacta impresa en la línea.
 - L11 (verbatim): «pero recuerda que esto vigiliara sesiones de gentle-shell que estaran en otros worktrees de git»
 - L12 (decisión del orquestador): S13 exige barrer todos los slugs del store global y mostrar el `cwd` de cada sesión; avisé al worker de T2 con esa restricción mientras corría.
+- L13 (decisión del humano): tres commits, uno por tarea (T1, T2, T3); quedaron en `e25c44c`, `cc5991c` y `415d575`.
+- L14 (decisión del orquestador): el trabajo previo sin commitear (kitty tabs, `prompt-autoanswer`) se capturó aparte en `841e32a` en vez de barrerse dentro de un commit de tarea.
