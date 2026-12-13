@@ -21,6 +21,7 @@ import {
 	type MonitorTimers,
 } from "./lib/monitor.ts"
 import { loadPullRequests, PR_INTERVAL_MS } from "./lib/prs.ts"
+import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
 
 export const COMMAND = "pr-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_PR_INTERVAL_MS"
@@ -29,12 +30,15 @@ export interface PrMonitorDeps {
 	env?: MonitorEnv
 	exec?: Exec
 	timers?: MonitorTimers
+	/** The registry `/gs-monitor` drives; defaults to the process-wide one. */
+	registry?: MonitorRegistry
 }
 
 export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	const env = deps.env ?? process.env
 	const exec = deps.exec ?? defaultExec
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, PR_INTERVAL_MS)
+	const registry = deps.registry ?? monitorRegistry
 
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
@@ -42,6 +46,9 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 		timers: deps.timers,
 		refresh: async (ctx) => loadPullRequests({ cwd: ctx.cwd, exec, command: COMMAND }),
 	})
+
+	// One code path per monitor: `/pr-monitor` and `/gs-monitor` drive this same pair.
+	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
 
 	pi.registerCommand(COMMAND, {
 		description:
@@ -53,18 +60,18 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 				return
 			}
 			if (parsed.action === "on") {
-				await monitor.start(ctx)
+				await registry.start(COMMAND, ctx)
 				ctx.ui.notify(`pr-monitor activado (refresco cada ${seconds(intervalMs)}).`, "info")
 				return
 			}
-			monitor.stop()
+			registry.stop(COMMAND)
 			ctx.ui.notify("pr-monitor desactivado.", "info")
 		},
 	})
 
 	// The session runtime is torn down on quit, /reload, /new and /resume: never leave a timer behind.
 	pi.on("session_shutdown", () => {
-		monitor.stop()
+		registry.stop(COMMAND)
 	})
 }
 

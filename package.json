@@ -9,7 +9,11 @@
   "pi": {
     "extensions": [
       "./extensions/session-monitor.ts",
-      "./extensions/pr-monitor.ts"
+      "./extensions/pr-monitor.ts",
+      "./extensions/prompt-autoanswer.ts",
+      "./extensions/subagent-watch.ts",
+      "./extensions/session-state.ts",
+      "./extensions/gs-monitor.ts"
     ]
   },
   "peerDependencies": {
