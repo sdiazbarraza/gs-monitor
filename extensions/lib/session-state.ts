@@ -1,0 +1,552 @@
+/**
+ * Read-only view of the Pi session store, and the report of what each session is doing.
+ *
+ * ## The store this reads
+ *
+ * Every session is one JSONL file under `<sessions root>/<project folder>/*.jsonl`, where the project folder is the
+ * cwd with its separators turned into dashes (`--home-dona-Proyectos-koru--`). The first line is the session header
+ * (`{type: "session", version, id, timestamp, cwd}`); every other line is one entry appended to the active branch
+ * (`{type, id, parentId, timestamp, …}`). The store is global: it holds every project and every worktree, so the
+ * scan walks all of them and never narrows itself to the reporting session's own repository. `readdirSync` order is
+ * not meaningful, and a session's own folder says nothing about which worktree it belongs to, so each session is
+ * identified by its header `cwd` — two worktrees of one repository are two different `cwd` values.
+ *
+ * Readers reused from `sessions.ts`: `resolveSessionsRoot` for the root (`GS_MONITOR_SESSIONS_DIR`, else the whole
+ * `~/.gentle-shell/agent/sessions`) and `projectFromSessionsDir` for the project label. That module's scan throws
+ * away an unreadable project folder; this one keeps it as its own "no disponible" line and keeps going (S13(d)),
+ * which is why the directory walk lives here.
+ *
+ * ## Where a pending question lives (the evidence)
+ *
+ * The store *does* record a question with its alternatives, and the record is complete before the session blocks:
+ *
+ * - Pi persists the assistant message on `message_end`, before the tool runs (`dist/core/agent-session.js:843`,
+ *   `sessionManager.appendMessage(event.message)`), and that append is an immediate `appendFileSync`
+ *   (`dist/core/session-manager.js:842`). So while a question tool is blocked on the terminal, the file already
+ *   holds its call and no result for it.
+ * - The call is an ordinary content item: `{"type":"toolCall","id":"call_…","arguments":{…}}` inside a
+ *   `message`/`assistant` entry, and its answer is a later `message`/`toolResult` entry whose `toolCallId` is that
+ *   same id.
+ * - The two asking tools and their argument shapes: `ask_user_choice` takes
+ *   `{question, options:[{label, description, value}], allowCustomResponse?}` (`extensions/ask-user-choice.ts:14-41`
+ *   in Gentle Shell); `ask_user_question` takes
+ *   `{questions:[{question, header, options:[{label, description, preview?}], multiSelect?}]}`
+ *   (`lib/questionnaire/schema.ts:40-72`). The alternatives are the `label`s; the `value` is an opaque token the ask
+ *   tool returns only after a selection, so this report repeats the labels and not the token.
+ *
+ * A question is *pending* when an ask call on the active branch has no tool result for its id; an answerable one
+ * carries at least two labelled alternatives per question. Anything less is a session defect
+ * (`pregunta sin alternativas`), reported and never answered (S9).
+ *
+ * ## Answering is not this module's, and cannot be an extension's
+ *
+ * The answer handle of an open ask list is a process-wide registry keyed by tool call id
+ * (`lib/desktop-feed-answers.ts:12-14` `Symbol.for("gentle-pi.desktop.ask-answer-handles/v1")` on `globalThis`,
+ * looked up by `askAnswerHandle()` at `:34-42`), fed by the desktop feed inside the session's own process
+ * (`extensions/gentle-desktop-feed.ts:593`). Each Pi session is its own process, so no extension can reach another
+ * session's handle, and no tool injects an answer into a blocked list: the extension surface has no such method (see
+ * `subagent-watch.ts` for that evidence). The only cross-session call available is `orchestrator_send_message`
+ * (`extensions/gentle-agents.ts:3367`, "Acceptance means enqueued, not read or completed"). So the report carries
+ * the question, its alternatives and that exact call, and the choice itself stays with the orchestrator and, for a
+ * big-impact answer, with the human (S10, S11).
+ *
+ * ## Phases, and what the store cannot prove
+ *
+ * `advancing` (a change inside the threshold), `idle` (no change past it, no call open), `stalled` (no change past
+ * it, with a tool call the file left open — the session is inside that call), `pending` (a question with concrete
+ * alternatives) and `defect` (a question that cannot be answered). The clock is the file mtime: as with the
+ * subagent store, a quiet file cannot tell a session thinking hard from one that was closed, and the report says
+ * `en idle` rather than claiming either.
+ */
+
+import { readdirSync, readFileSync, statSync } from "node:fs"
+import { join } from "node:path"
+import { firstLine } from "./monitor.ts"
+import { projectFromSessionsDir } from "./sessions.ts"
+
+/** How often the report is refreshed by default. */
+export const SESSION_STATE_INTERVAL_MS = 30_000
+
+/** Five minutes without an observable change: the default threshold between `advancing` and `idle`. */
+export const SESSION_STATE_STALL_MS = 5 * 60_000
+
+export const SESSION_STATE_INTERVAL_ENV = "GS_MONITOR_SESSION_STATE_INTERVAL_MS"
+export const SESSION_STATE_STALL_ENV = "GS_MONITOR_SESSION_STATE_STALL_MS"
+
+const SESSION_FILE_SUFFIX = ".jsonl"
+/** The tools that ask a human; their calls are the ones that can be pending. */
+const ASK_TOOL = /^ask_user/
+/** Reasons a question is a defect instead of an answerable item. */
+export const DEFECT_NO_OPTIONS = "pregunta sin alternativas"
+const LONGEST_TASK = 80
+
+export type SessionPhase = "advancing" | "idle" | "stalled" | "pending" | "defect"
+
+export interface SessionChoice {
+	label: string
+}
+
+export interface SessionQuestion {
+	/** The asking tool, as the transcript records it. */
+	tool: string
+	/** The tool call id: the opaque request id of this question. */
+	requestId: string
+	/** One item per question; `ask_user_choice` always has exactly one. */
+	items: { text: string; options: SessionChoice[] }[]
+}
+
+export interface SessionState {
+	/** The project label: the session folder without its dashes. */
+	project: string
+	/** The project folder name as it appears in the store. */
+	folder: string
+	file: string
+	sessionId: string
+	/** The cwd recorded in the session header: the worktree the session runs in. */
+	cwd: string | undefined
+	/** The worktree root a session entry recorded, when it differs from the header cwd. */
+	worktree: string | undefined
+	/** The current task, when the session recorded one. */
+	task: string | undefined
+	/** The tool call a `stalled` session is inside, if the record names one. */
+	openTool: string | undefined
+	/** The asking tool of a `pending` or `defect` session. */
+	questionTool: string | undefined
+	lastActivityMs: number
+	idleMs: number
+	minutes: number
+	phase: SessionPhase
+	question: SessionQuestion | undefined
+	defect: string | undefined
+	defectQuestion: string | undefined
+}
+
+export interface SessionStoreFailure {
+	/** What could not be read: a project folder, a session file, or `folder/file`. */
+	scope: string
+	cause: string
+}
+
+export interface SessionStateScan {
+	sessions: SessionState[]
+	failures: SessionStoreFailure[]
+}
+
+export interface SessionStateOptions {
+	nowMs?: number
+	thresholdMs?: number
+}
+
+export interface SessionStateReader {
+	/** Read the whole store, reusing the previous parse of every file that did not change. */
+	scan(root: string, options?: SessionStateOptions): SessionStateScan
+}
+
+/** What one session file says, once parsed. */
+interface ParsedSession {
+	sessionId: string
+	cwd: string | undefined
+	worktree: string | undefined
+	publishedTask: string | undefined
+	name: string | undefined
+	firstUserText: string | undefined
+	/** The last ask call on the active branch that has no result yet. */
+	openAsk:
+		| { callId: string; tool: string; items: { text: string; options: SessionChoice[] }[]; defect: string | undefined; questionText: string }
+		| undefined
+	/** The last non-ask tool call on the active branch that has no result yet. */
+	openTool: string | undefined
+}
+
+const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, stalled: 2, idle: 3, advancing: 4 }
+
+/**
+ * A reader with a per-file cache: a session file is parsed again only when its size or mtime changed, so a refresh
+ * over a big store stats every file and reparses only the ones that moved.
+ */
+export function createSessionStateReader(): SessionStateReader {
+	const cache = new Map<string, { size: number; mtimeMs: number; parsed: ParsedSession }>()
+	return {
+		scan(root, options = {}) {
+			const nowMs = options.nowMs ?? Date.now()
+			const thresholdMs = options.thresholdMs ?? SESSION_STATE_STALL_MS
+			const failures: SessionStoreFailure[] = []
+			const sessions: SessionState[] = []
+			for (const group of listProjectGroups(root, failures)) {
+				for (const file of group.files) {
+					let stats: { size: number; mtimeMs: number }
+					try {
+						const stat = statSync(file)
+						stats = { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }
+					} catch (error) {
+						failures.push({ scope: scopeOf(group.folder, file), cause: causeOf(error) })
+						continue
+					}
+					let parsed = cache.get(file)
+					if (parsed === undefined || parsed.size !== stats.size || parsed.mtimeMs !== stats.mtimeMs) {
+						try {
+							const entry = parseSessionFile(file)
+							parsed = { ...stats, parsed: entry }
+							cache.set(file, parsed)
+						} catch (error) {
+							cache.delete(file)
+							failures.push({ scope: scopeOf(group.folder, file), cause: causeOf(error) })
+							continue
+						}
+					}
+					sessions.push(stateOf(group.folder, file, stats.mtimeMs, parsed.parsed, { nowMs, thresholdMs }))
+				}
+			}
+			return { sessions: sortSessions(sessions), failures }
+		},
+	}
+}
+
+/** One scan with no cache: the pure reading of a store at a moment. */
+export function scanSessionStates(root: string, options: SessionStateOptions = {}): SessionStateScan {
+	return createSessionStateReader().scan(root, options)
+}
+
+/**
+ * The status line plus one line per session, with the question and the alternatives of a pending one and the defect
+ * of one that cannot be answered. Failures are appended as their own "no disponible" lines, so a broken folder never
+ * hides the readable sessions.
+ */
+export function formatSessionStateLines(
+	scan: SessionStateScan,
+	options: SessionStateOptions & { command?: string } = {},
+): string[] {
+	const command = options.command ?? "session-state"
+	const count = (phase: SessionPhase): number => scan.sessions.filter((session) => session.phase === phase).length
+	const stopped = count("idle") + count("stalled")
+	const header =
+		scan.sessions.length === 0
+			? `${command} · sin sesiones en el store`
+			: `${command} · ${scan.sessions.length} ${scan.sessions.length === 1 ? "sesión" : "sesiones"} · pendientes ${count("pending")} · defectos ${count("defect")} · detenidas ${stopped}`
+	const lines = [scan.failures.length === 0 ? header : `${header} · no disponible ${scan.failures.length}`]
+	for (const session of scan.sessions) {
+		lines.push(sessionLine(session))
+		if (session.phase === "pending" && session.question !== undefined) {
+			lines.push(questionLine(session), orchestratorLine(session))
+		}
+		if (session.phase === "defect") lines.push(defectLine(session))
+	}
+	for (const failure of scan.failures) lines.push(`${command} · no disponible: ${failure.scope}: ${failure.cause}`)
+	return lines
+}
+
+/** `<project> · <task> · <phase> · <N> min sin avance · cwd <cwd>[ · worktree <root>]`. */
+function sessionLine(session: SessionState): string {
+	const task = session.task ?? "sin tarea registrada"
+	const phase =
+		session.phase === "stalled" ? `pegado dentro de la llamada «${openToolOf(session)}»` : PHASE_LABEL[session.phase]
+	const cwd = session.cwd ?? "desconocido"
+	const worktree = session.worktree === undefined ? "" : ` · worktree ${session.worktree}`
+	return `${session.project} · ${task} · ${phase} · ${session.minutes} min sin avance · cwd ${cwd}${worktree}`
+}
+
+const PHASE_LABEL: Record<Exclude<SessionPhase, "stalled">, string> = {
+	advancing: "avanzando",
+	idle: "en idle",
+	pending: "pendiente",
+	defect: "defecto",
+}
+
+/** The open call a `stalled` session is inside; recorded on the state so the line can name it. */
+function openToolOf(session: SessionState): string {
+	return session.openTool ?? "una herramienta"
+}
+
+/** `⇒ pregunta de <id> (<tool>): <text> · alternativas: 1 a · 2 b` per question. */
+function questionLine(session: SessionState): string {
+	const question = session.question
+	if (question === undefined) return ""
+	const items = question.items
+		.map((item) => `${item.text} · alternativas: ${alternativesOf(item.options)}`)
+		.join(" | ")
+	return `⇒ pregunta de ${session.sessionId} (${question.tool}): ${items}`
+}
+
+function alternativesOf(options: SessionChoice[]): string {
+	return options.map((option, index) => `${index + 1} ${option.label}`).join(" · ")
+}
+
+/** What the orchestrator must do: choose inside the offered set, or hand a big-impact answer to the human. */
+function orchestratorLine(session: SessionState): string {
+	return `⇒ elegí una de esas alternativas, nunca fuera de ellas (S10); con impacto grande —datos irreversibles, seguridad, contratos que otros consumen, concurrencia, entrega o entorno, o sin prueba que detecte la regresión— presentá las alternativas al humano y esperá (S11). gs-monitor no responde: el aviso exacto es orchestrator_send_message({recipient_session_id:"${session.sessionId}", message:"…", reason:"…"})`
+}
+
+/** A question that cannot be answered is a defect of the session, and it is reported as such. */
+function defectLine(session: SessionState): string {
+	const reason = session.defect ?? DEFECT_NO_OPTIONS
+	const text = session.defectQuestion === undefined || session.defectQuestion.length === 0 ? "" : ` · ${session.defectQuestion}`
+	return `⇒ defecto en ${session.sessionId} (${session.questionTool ?? "ask"}): ${reason}${text} · no se responde: vuelve a pedir la decisión con 2-4 alternativas concretas`
+}
+
+interface ProjectGroup {
+	folder: string
+	files: string[]
+}
+
+/**
+ * Every `*.jsonl` of every project folder, plus any directly under the root (a custom session directory). An
+ * unreadable folder becomes its own failure and the walk continues.
+ */
+function listProjectGroups(root: string, failures: SessionStoreFailure[]): ProjectGroup[] {
+	const groups: ProjectGroup[] = []
+	const direct: string[] = []
+	for (const entry of readdirSync(root, { withFileTypes: true })) {
+		const full = join(root, entry.name)
+		if (entry.isFile()) {
+			if (entry.name.endsWith(SESSION_FILE_SUFFIX)) direct.push(full)
+			continue
+		}
+		if (!entry.isDirectory()) continue
+		let names: string[]
+		try {
+			names = readdirSync(full)
+		} catch (error) {
+			failures.push({ scope: entry.name, cause: causeOf(error) })
+			continue
+		}
+		const files = names.filter((name) => name.endsWith(SESSION_FILE_SUFFIX)).map((name) => join(full, name))
+		if (files.length > 0) groups.push({ folder: entry.name, files })
+	}
+	if (direct.length > 0) groups.push({ folder: "", files: direct })
+	return groups
+}
+
+/** One session's state from its parsed record and its mtime. */
+function stateOf(
+	folder: string,
+	file: string,
+	fileMtimeMs: number,
+	parsed: ParsedSession,
+	options: { nowMs: number; thresholdMs: number },
+): SessionState {
+	const idleMs = Math.max(0, options.nowMs - fileMtimeMs)
+	const ask = parsed.openAsk
+	const phase: SessionPhase =
+		ask !== undefined
+			? ask.defect === undefined
+				? "pending"
+				: "defect"
+			: idleMs < options.thresholdMs
+				? "advancing"
+				: parsed.openTool === undefined
+					? "idle"
+					: "stalled"
+	const state: SessionState = {
+		project: folder.length === 0 ? "sin proyecto" : projectFromSessionsDir(folder),
+		folder,
+		file,
+		sessionId: parsed.sessionId,
+		cwd: parsed.cwd,
+		worktree: parsed.worktree !== undefined && parsed.worktree !== parsed.cwd ? parsed.worktree : undefined,
+		task: parsed.publishedTask ?? parsed.name ?? parsed.firstUserText,
+		lastActivityMs: fileMtimeMs,
+		idleMs,
+		minutes: Math.floor(idleMs / 60_000),
+		phase,
+		question: ask !== undefined && ask.defect === undefined ? { tool: ask.tool, requestId: ask.callId, items: ask.items } : undefined,
+		defect: ask?.defect,
+		defectQuestion: ask?.defect === undefined ? undefined : ask.questionText,
+		openTool: parsed.openTool,
+		questionTool: ask?.tool,
+	}
+	return state
+}
+
+function sortSessions(sessions: SessionState[]): SessionState[] {
+	return sessions.sort(
+		(left, right) =>
+			RANK[left.phase] - RANK[right.phase] || right.idleMs - left.idleMs || left.file.localeCompare(right.file),
+	)
+}
+
+/** The scope a failure is attributed to: the folder, or `folder/file`. */
+function scopeOf(folder: string, file: string): string {
+	const name = file.slice(file.lastIndexOf("/") + 1)
+	return folder.length === 0 ? name : `${folder}/${name}`
+}
+
+/** One complete session file: its header, its recorded task, and the calls of its active branch that stay open. */
+function parseSessionFile(file: string): ParsedSession {
+	const text = readFileSync(file, "utf8")
+	const lines = text.split("\n")
+	const entries: Record<string, unknown>[] = []
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index].trim()
+		if (line.length === 0) continue
+		try {
+			const parsed = JSON.parse(line) as unknown
+			if (parsed !== null && typeof parsed === "object") entries.push(parsed as Record<string, unknown>)
+		} catch (error) {
+			// A write in flight leaves the last line unfinished; anything before it is a broken store.
+			if (index === lines.length - 1) continue
+			throw new Error(causeOf(error))
+		}
+	}
+	const header = entries.find((entry) => entry.type === "session")
+	if (header === undefined) throw new Error("sin cabecera de sesión")
+
+	const parentOf = new Map<string, string | undefined>()
+	let leaf: string | undefined
+	for (const entry of entries) {
+		const id = typeof entry.id === "string" ? entry.id : undefined
+		if (id === undefined) continue
+		parentOf.set(id, typeof entry.parentId === "string" ? entry.parentId : undefined)
+		leaf = id
+	}
+	const active = new Set<string>()
+	for (let id = leaf; id !== undefined && !active.has(id); id = parentOf.get(id)) active.add(id)
+
+	const parsed: ParsedSession = {
+		sessionId: typeof header.id === "string" ? header.id : "sesión sin id",
+		cwd: textOf(header.cwd),
+		worktree: undefined,
+		publishedTask: undefined,
+		name: undefined,
+		firstUserText: undefined,
+		openAsk: undefined,
+		openTool: undefined,
+	}
+	const results = new Set<string>()
+	for (const entry of entries) {
+		const message = entry.message as Record<string, unknown> | undefined
+		if (message !== undefined && typeof message === "object" && message.role === "toolResult" && typeof message.toolCallId === "string") {
+			results.add(message.toolCallId)
+		}
+	}
+	const calls: { entryId: string; callId: string; tool: string; args: unknown }[] = []
+	for (const entry of entries) {
+		const id = typeof entry.id === "string" ? entry.id : undefined
+		const onActive = id === undefined || active.has(id)
+		if (entry.type === "custom") {
+			const data = entry.data as Record<string, unknown> | undefined
+			if (entry.customType === "gentle-pi.session-worktree/v1") {
+				const root = textOf(data?.root)
+				if (root !== undefined) parsed.worktree = root
+			}
+			if (entry.customType === "gentle-agents.published-state") {
+				const task = publishedTaskOf(data)
+				if (task !== undefined) parsed.publishedTask = task
+			}
+			continue
+		}
+		if (entry.type === "session_info") {
+			const name = textOf(entry.name)
+			if (name !== undefined) parsed.name = name
+			continue
+		}
+		if (!onActive || entry.type !== "message") continue
+		const message = entry.message as Record<string, unknown> | undefined
+		if (message === undefined || typeof message !== "object") continue
+		if (message.role === "user" && parsed.firstUserText === undefined) {
+			parsed.firstUserText = cap(firstLine(messageText(message.content)))
+		}
+		if (message.role !== "assistant" || !Array.isArray(message.content)) continue
+		for (const part of message.content as Record<string, unknown>[]) {
+			if (part === null || typeof part !== "object" || part.type !== "toolCall") continue
+			const callId = typeof part.id === "string" ? part.id : undefined
+			const tool = typeof part.name === "string" ? part.name : undefined
+			if (callId === undefined || tool === undefined || results.has(callId)) continue
+			calls.push({ entryId: id ?? "", callId, tool, args: part.arguments })
+		}
+	}
+	const last = calls.at(-1)
+	if (last !== undefined) {
+		if (ASK_TOOL.test(last.tool)) parsed.openAsk = askOf(last)
+		else parsed.openTool = last.tool
+	}
+	return parsed
+}
+
+/** The question an open ask records, with its alternatives or its defect. */
+function askOf(call: { callId: string; tool: string; args: unknown }): ParsedSession["openAsk"] {
+	const args = parseArgs(call.args)
+	if (call.tool === "ask_user_choice") {
+		const questionText = textOf((args as Record<string, unknown>)?.question) ?? ""
+		const options = optionsOf((args as Record<string, unknown>)?.options)
+		if (options.length < 2) return { callId: call.callId, tool: call.tool, items: [], defect: DEFECT_NO_OPTIONS, questionText }
+		return { callId: call.callId, tool: call.tool, items: [{ text: questionText, options }], defect: undefined, questionText }
+	}
+	if (call.tool === "ask_user_question") {
+		const questions = (args as Record<string, unknown>)?.questions
+		const items = Array.isArray(questions)
+			? questions.map((question) => {
+					const record = question as Record<string, unknown>
+					return { text: textOf(record?.question) ?? "", options: optionsOf(record?.options) }
+				})
+			: []
+		const questionText = items.map((item) => item.text).filter((text) => text.length > 0).join(" | ")
+		if (items.length === 0 || items.some((item) => item.options.length < 2)) {
+			return { callId: call.callId, tool: call.tool, items: [], defect: DEFECT_NO_OPTIONS, questionText }
+		}
+		return { callId: call.callId, tool: call.tool, items, defect: undefined, questionText }
+	}
+	return {
+		callId: call.callId,
+		tool: call.tool,
+		items: [],
+		defect: `pregunta de un ask no reconocido (${call.tool})`,
+		questionText: "",
+	}
+}
+
+/** The labelled alternatives of a question; anything without a usable label is not an alternative. */
+function optionsOf(value: unknown): SessionChoice[] {
+	if (!Array.isArray(value)) return []
+	const options: SessionChoice[] = []
+	for (const option of value) {
+		const label = textOf((option as Record<string, unknown>)?.label)
+		if (label !== undefined) options.push({ label: cap(label) })
+	}
+	return options
+}
+
+/** `objective`, then `work.area/topic`, then the harness's current alias. */
+function publishedTaskOf(data: Record<string, unknown> | undefined): string | undefined {
+	const state = data?.state as Record<string, unknown> | undefined
+	const objective = textOf(state?.objective)
+	if (objective !== undefined) return cap(objective)
+	const work = state?.work as Record<string, unknown> | undefined
+	const area = textOf(work?.area)
+	const topic = textOf(work?.topic)
+	if (area !== undefined && topic !== undefined) return cap(`${area}: ${topic}`)
+	if (topic !== undefined) return cap(topic)
+	const aliases = data?.aliases as Record<string, unknown> | undefined
+	return textOf(aliases?.currentAlias) === undefined ? undefined : cap(textOf(aliases?.currentAlias) as string)
+}
+
+function parseArgs(value: unknown): unknown {
+	if (typeof value !== "string") return value
+	try {
+		return JSON.parse(value)
+	} catch {
+		return {}
+	}
+}
+
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content
+	if (!Array.isArray(content)) return ""
+	return (content as Record<string, unknown>[])
+		.map((part) => (part !== null && typeof part === "object" && part.type === "text" ? textOf(part.text) ?? "" : ""))
+		.filter((text) => text.length > 0)
+		.join("\n")
+}
+
+function textOf(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const line = firstLine(value)
+	return line.length === 0 ? undefined : line
+}
+
+function cap(text: string): string {
+	return text.length <= LONGEST_TASK ? text : `${text.slice(0, LONGEST_TASK - 1)}…`
+}
+
+function causeOf(error: unknown): string {
+	return firstLine(error instanceof Error ? error.message : String(error)) || "causa desconocida"
+}
