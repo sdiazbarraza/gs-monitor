@@ -47,3 +47,4 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 - L16 (decisión del orquestador): se interpreta como identificar y vigilar las sesiones que llevan entrada de persona en el store, con la persona como nombre visible, y resumir el resto en una línea; pendiente de que el humano lo confirme.
 - L17 (verbatim): «si solo debe buscar las sesiones que tengan session-persona»
 - L18 (decisión del humano): el filtro es excluyente: solo sesiones con persona, nada más, ni contadas; T4 entregado en `03cdd87`.
+- L19 (verbatim): «saltate la revision nativa» — el humano deja T3 sin revisión nativa; el lineage `review-1c5ba5309c373505` queda sin autoridad quemada y los worktrees temporales de revisión se eliminaron.
