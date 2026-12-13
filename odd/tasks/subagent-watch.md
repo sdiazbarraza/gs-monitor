@@ -18,12 +18,14 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 - S11: Si la respuesta tiene impacto grande — cualquiera de los seis ítems de riesgo del arnés: datos irreversibles, seguridad, contratos que otros consumen, concurrencia, entrega o entorno, o ausencia de prueba que detecte la regresión — el orquestador no responde y espera la respuesta del humano, presentándole las alternativas tal como llegaron.
 - S12: La vigilancia completa se activa con `/gs-monitor on` y se detiene con `/gs-monitor off`. `on` deja en on a `session-monitor` y a `pr-monitor`, con su comportamiento actual sin cambios, y activa además la vigilancia de subagentes y de preguntas; `off` los deja en off a todos, cancela los temporizadores y borra las líneas. Los comandos existentes (`/session-monitor`, `/pr-monitor`) siguen válidos como alias y no cambian su comportamiento.
 - S13: La vigilancia cubre sesiones de gentle-shell en otros worktrees de Git, no solo la sesión actual. La fuente es el store global `~/.gentle-shell/agent/sessions/<slug>/*.jsonl`, con un directorio por `cwd` y la cabecera de cada sesión con su `cwd`; el reporte muestra el slug del proyecto y el `cwd`/worktree, para distinguir dos worktrees del mismo repositorio. Nunca se limita al repositorio actual, y un directorio ilegible degrada sin ocultar los legibles.
+- S14: `gs-monitor` busca únicamente las sesiones que tengan `session-persona`. La persona elegida se persiste en el store como entrada personalizada `pi-session-personas-gs.persona` y su nombre pasa a ser el nombre de la sesión. El reporte incluye solo esas sesiones, identificadas por su persona; una sesión sin esa entrada no se lista ni se cuenta. Si no hay ninguna, se muestra una sola línea neutra que lo dice.
 
 ## Tasks
 
 - T1 · S1-S7 · gentle-ai-worker · `e25c44c` `feat(monitor): watch subagent tasks and report stalled ones` · edición en `extensions/`, `tests/`, `README.md`.
 - T2 · S8-S11 y S13 · gentle-ai-worker · `cc5991c` `feat(monitor): report session state across worktrees and pending questions` · edición en `extensions/`, `tests/`, `README.md`, `package.json`.
 - T3 · S12 · gentle-ai-worker · `415d575` `feat(monitor): add /gs-monitor on|off aggregator` · edición en `extensions/`, `tests/`, `README.md`, `package.json`.
+- T4 · S14 · gentle-ai-worker · `feat(monitor): report only persona sessions` · edición en `extensions/`, `tests/`, `README.md`; entregado, 160 tests en verde, commit pendiente del spot check.
 
 ## Log
 
@@ -41,3 +43,5 @@ Alcance de T1: la señal visible en la sesión del orquestador; la acción de in
 - L12 (decisión del orquestador): S13 exige barrer todos los slugs del store global y mostrar el `cwd` de cada sesión; avisé al worker de T2 con esa restricción mientras corría.
 - L13 (decisión del humano): tres commits, uno por tarea (T1, T2, T3); quedaron en `e25c44c`, `cc5991c` y `415d575`.
 - L14 (decisión del orquestador): el trabajo previo sin commitear (kitty tabs, `prompt-autoanswer`) se capturó aparte en `841e32a` en vez de barrerse dentro de un commit de tarea.
+- L15 (verbatim): «gs-monitor, debe utilizar a las sesiones que estan creadas para session-persona, se entiende?»
+- L16 (decisión del orquestador): se interpreta como identificar y vigilar las sesiones que llevan entrada de persona en el store, con la persona como nombre visible, y resumir el resto en una línea; pendiente de que el humano lo confirme.

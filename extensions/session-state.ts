@@ -1,10 +1,20 @@
 /**
  * Session State extension
  *
- * `/session-state on` reports, in the footer status line and as a widget above the editor, what every Pi session of
- * the local store is doing: its project, the worktree it runs in, the task it recorded, how long it has been without
- * activity, its phase — and, when it is waiting on a question, the question text with the alternatives it offers, or
- * the defect that makes it unanswerable. `/session-state off` stops the timer and clears both lines.
+ * `/session-state on` reports, in the footer status line and as a widget above the editor, what every **persona**
+ * session of the local store is doing: its persona, its project, the worktree it runs in, the task it recorded, how
+ * long it has been without activity, its phase — and, when it is waiting on a question, the question text with the
+ * alternatives it offers, or the defect that makes it unanswerable. Only the sessions that chose a persona with the
+ * `pi-session-personas-gs` package are reported (S14); with none of them the report is one neutral line.
+ * `/session-state off` stops the timer and clears both lines.
+ *
+ * ## Only persona sessions
+ *
+ * The persona choice is the custom session entry `pi-session-personas-gs.persona` (`PERSONA_ENTRY`), persisted as
+ * `{ data: { id } }` on the active branch of the session file. A session without it — or one whose last such entry
+ * cleared the persona — is not listed and not counted anywhere. The filter narrows what is reported, never where the
+ * watch looks: the scan still walks the whole store, so persona sessions in other project folders and worktrees are
+ * reported.
  *
  * ## Scope: the whole store, not this session's repository
  *
@@ -84,7 +94,7 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Reporta el estado de todas las sesiones Pi del store: proyecto, worktree, tarea, minutos sin avance, fase, y la pregunta pendiente con sus alternativas (o el defecto que la hace irresoluble). Uso: /session-state on|off.",
+			"Reporta el estado de las sesiones con persona del store (entrada pi-session-personas-gs.persona): proyecto, worktree, tarea, minutos sin avance, fase, y la pregunta pendiente con sus alternativas (o el defecto que la hace irresoluble). Uso: /session-state on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {

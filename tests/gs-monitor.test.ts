@@ -164,6 +164,14 @@ function makeStore(): Store {
 				cwd: "/home/dona/Proyectos/alfa",
 			}),
 			JSON.stringify({ type: "message", id: "e1", parentId: null, message: { role: "user", content: "tarea alfa" } }),
+			// The persona entry: without it `session-state` does not report the session at all (S14).
+			JSON.stringify({
+				type: "custom",
+				customType: "pi-session-personas-gs.persona",
+				data: { id: "ada" },
+				id: "e2",
+				parentId: "e1",
+			}),
 		].join("\n") + "\n",
 	)
 	const date = new Date(NOW - 2 * MIN)

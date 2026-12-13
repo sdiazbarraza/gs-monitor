@@ -154,6 +154,8 @@ interface Fixture {
 	cwd?: string
 	ageMs?: number
 	entries?: unknown[]
+	/** Persona entry of the `pi-session-personas-gs` package appended last; `null` is the clearing entry. */
+	persona?: string | null
 }
 
 interface Store {
@@ -178,7 +180,9 @@ function makeStore(): Store {
 				cwd: fixture.cwd ?? "/home/dona/Proyectos/alfa",
 			}
 			let parent: string | undefined
-			const entries = (fixture.entries ?? []).map((entry, index) => {
+			const source = [...(fixture.entries ?? [])]
+			if (fixture.persona !== undefined) source.push({ type: "custom", customType: "pi-session-personas-gs.persona", data: { id: fixture.persona } })
+			const entries = source.map((entry, index) => {
 				const id = `e${index + 1}`
 				const linked = { ...(entry as Record<string, unknown>), id, parentId: parent }
 				parent = id
@@ -232,8 +236,8 @@ test("the extension registers one command and no tool surface", () => {
 test("`on` renders every session of every project of the store, ignoring the current project folder", async () => {
 	const store = makeStore()
 	try {
-		store.write({ slug: ALFA, cwd: "/home/dona/Proyectos/alfa", ageMs: 2 * MIN, entries: [userMessage("tarea alfa")] })
-		store.write({ slug: BETA, cwd: "/home/dona/Proyectos/beta", ageMs: 9 * MIN, entries: [userMessage("tarea beta")] })
+		store.write({ slug: ALFA, cwd: "/home/dona/Proyectos/alfa", ageMs: 2 * MIN, persona: "ada", entries: [userMessage("tarea alfa")] })
+		store.write({ slug: BETA, cwd: "/home/dona/Proyectos/beta", ageMs: 9 * MIN, persona: "bob", entries: [userMessage("tarea beta")] })
 
 		const ui = makeUI()
 		const timers = makeTimers()
@@ -245,8 +249,8 @@ test("`on` renders every session of every project of the store, ignoring the cur
 		const widget = ui.lastWidget(KEY)
 		assert.ok(widget)
 		assert.equal(widget.length, 2)
-		assert.match(widget[0], /^home-dona-Proyectos-beta · tarea beta · en idle · 9 min sin avance · cwd \/home\/dona\/Proyectos\/beta$/)
-		assert.match(widget[1], /^home-dona-Proyectos-alfa · tarea alfa · avanzando · 2 min sin avance · cwd \/home\/dona\/Proyectos\/alfa$/)
+		assert.match(widget[0], /^persona bob · home-dona-Proyectos-beta · tarea beta · en idle · 9 min sin avance · cwd \/home\/dona\/Proyectos\/beta$/)
+		assert.match(widget[1], /^persona ada · home-dona-Proyectos-alfa · tarea alfa · avanzando · 2 min sin avance · cwd \/home\/dona\/Proyectos\/alfa$/)
 		assert.equal(ui.notices.at(-1)?.message, "session-state activado (umbral 5 min, refresco cada 30 s).")
 	} finally {
 		cleanup(store)
@@ -256,7 +260,7 @@ test("`on` renders every session of every project of the store, ignoring the cur
 test("the interval and the stall threshold come from the environment, in the monitors' style", async () => {
 	const store = makeStore()
 	try {
-		store.write({ slug: ALFA, ageMs: 2 * MIN, entries: [userMessage("quieta")] })
+		store.write({ slug: ALFA, ageMs: 2 * MIN, persona: "ada", entries: [userMessage("quieta")] })
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
@@ -284,7 +288,7 @@ test("the interval and the stall threshold come from the environment, in the mon
 test("the timer surfaces a question that appears after activation, with its alternatives", async () => {
 	const store = makeStore()
 	try {
-		const path = store.write({ slug: ALFA, sessionId: "01a27171-0000-7000-8000-0000000000aa", ageMs: MIN, entries: [userMessage("aplicar")] })
+		const path = store.write({ slug: ALFA, sessionId: "01a27171-0000-7000-8000-0000000000aa", ageMs: MIN, entries: [userMessage("aplicar")], persona: "ada" })
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
@@ -292,7 +296,7 @@ test("the timer surfaces a question that appears after activation, with its alte
 		await pi.run(KEY, "on", makeContext(ui))
 		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
 
-		writeFileSync(path, `${readFileSync(path, "utf8").trimEnd()}\n${JSON.stringify({ ...(pendingChoice("call_1") as Record<string, unknown>), id: "e9", parentId: "e1" })}\n`)
+		writeFileSync(path, `${readFileSync(path, "utf8").trimEnd()}\n${JSON.stringify({ ...(pendingChoice("call_1") as Record<string, unknown>), id: "e9", parentId: "e2" })}\n`)
 		const date = new Date(NOW - 8 * MIN)
 		utimesSync(path, date, date)
 		await timers.tick()
@@ -368,7 +372,7 @@ test("a missing store degrades to one line with its cause and recovers on the ne
 		const path = join(root, ALFA, "s.jsonl")
 		writeFileSync(
 			path,
-			`${JSON.stringify({ type: "session", version: 3, id: "01a27171-0000-7000-8000-0000000000ff", timestamp: "2026-12-11T18:00:00.000Z", cwd: "/home/dona/Proyectos/alfa" })}\n${JSON.stringify({ ...(userMessage("recuperada") as Record<string, unknown>), id: "e1", parentId: null })}\n`,
+			`${JSON.stringify({ type: "session", version: 3, id: "01a27171-0000-7000-8000-0000000000ff", timestamp: "2026-12-11T18:00:00.000Z", cwd: "/home/dona/Proyectos/alfa" })}\n${JSON.stringify({ ...(userMessage("recuperada") as Record<string, unknown>), id: "e1", parentId: null })}\n${JSON.stringify({ type: "custom", customType: "pi-session-personas-gs.persona", data: { id: "ada" }, id: "e2", parentId: "e1" })}\n`,
 		)
 		const date = new Date(NOW - 9 * MIN)
 		utimesSync(path, date, date)
@@ -403,7 +407,7 @@ test("`session_shutdown` stops the timer and clears the lines", async () => {
 test("a full watch cycle leaves every session file byte for byte unchanged", async () => {
 	const store = makeStore()
 	try {
-		const path = store.write({ slug: ALFA, ageMs: 20 * MIN, entries: [userMessage("quieta"), pendingChoice("call_1")] })
+		const path = store.write({ slug: ALFA, ageMs: 20 * MIN, persona: "ada", entries: [userMessage("quieta"), pendingChoice("call_1")] })
 		const before = { text: readFileSync(path, "utf8"), mtimeMs: statSync(path).mtimeMs }
 		const ui = makeUI()
 		const timers = makeTimers()
@@ -415,6 +419,29 @@ test("a full watch cycle leaves every session file byte for byte unchanged", asy
 
 		assert.deepEqual({ text: readFileSync(path, "utf8"), mtimeMs: statSync(path).mtimeMs }, before)
 		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("a store with no persona session renders one neutral line and no widget at all", async () => {
+	const store = makeStore()
+	try {
+		store.write({ slug: ALFA, ageMs: 3 * MIN, entries: [userMessage("sin persona")] })
+		store.write({ slug: BETA, ageMs: 9 * MIN, entries: [pendingChoice("call_sin_persona")] })
+
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
+		await pi.run(KEY, "on", makeContext(ui))
+
+		assert.equal(
+			ui.lastStatus(KEY),
+			"session-state · sin sesiones con persona · ninguna sesión del store tiene la entrada pi-session-personas-gs.persona",
+		)
+		// A single line is the status line; the widget is cleared, never rendered as an empty list.
+		assert.equal(ui.lastWidget(KEY), undefined)
 	} finally {
 		cleanup(store)
 	}

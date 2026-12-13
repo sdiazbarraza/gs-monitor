@@ -16,6 +16,9 @@ const MIN = 60_000
 const ALFA = "--home-dona-Proyectos-alfa--"
 const BETA = "--home-dona-Proyectos-beta--"
 const REPO = "--home-dona-Proyectos-repo--"
+/** The one neutral line a store without persona sessions reports. */
+const NEUTRAL =
+	"session-state · sin sesiones con persona · ninguna sesión del store tiene la entrada pi-session-personas-gs.persona"
 
 type Entry = Record<string, unknown>
 
@@ -29,6 +32,8 @@ interface Fixture {
 	entries?: Entry[]
 	/** Written verbatim instead of the generated session. */
 	raw?: string
+	/** Persona entry of the `pi-session-personas-gs` package appended last; `null` is the clearing entry. */
+	persona?: string | null
 }
 
 interface Store {
@@ -57,7 +62,9 @@ function makeStore(): Store {
 				timestamp: "2026-12-11T18:00:00.000Z",
 				cwd: fixture.cwd ?? "/home/dona/Proyectos/alfa",
 			})
-			const body = fixture.raw ?? [header, ...chainEntries(fixture.entries ?? [])].map((line) => (typeof line === "string" ? line : JSON.stringify(line))).join("\n")
+			const entries = [...(fixture.entries ?? [])]
+			if (fixture.persona !== undefined) entries.push(personaEntry(fixture.persona))
+			const body = fixture.raw ?? [header, ...chainEntries(entries)].map((line) => (typeof line === "string" ? line : JSON.stringify(line))).join("\n")
 			writeFileSync(path, `${body}\n`)
 			const date = new Date(NOW - age)
 			utimesSync(path, date, date)
@@ -90,6 +97,13 @@ const worktree = (root: string, sessionId: string): Entry => ({
 	type: "custom",
 	customType: "gentle-pi.session-worktree/v1",
 	data: { sessionId, root, evidence: "session:cwd" },
+})
+
+/** The custom entry the persona package appends: `{ id }` chooses, `{ id: null }` clears. */
+const personaEntry = (id: string | null): Entry => ({
+	type: "custom",
+	customType: "pi-session-personas-gs.persona",
+	data: { id },
 })
 
 const publishedState = (state: Record<string, unknown>): Entry => ({
@@ -137,19 +151,20 @@ function lines(store: Store, options: { nowMs?: number; thresholdMs?: number } =
 test("every project directory is listed with its project, task, minutes and phase", () => {
 	const store = makeStore()
 	try {
-		store.write({ slug: ALFA, cwd: "/home/dona/Proyectos/alfa", ageMs: 2 * MIN, entries: [userMessage("primera tarea"), sessionInfo("Orquestador alfa")] })
+		store.write({ slug: ALFA, cwd: "/home/dona/Proyectos/alfa", ageMs: 2 * MIN, persona: "ada", entries: [userMessage("primera tarea"), sessionInfo("Orquestador alfa")] })
 		store.write({
 			slug: BETA,
 			file: "2026-12-11T18-10-00-000Z_a.jsonl",
 			cwd: "/home/dona/Proyectos/beta",
 			ageMs: 9 * MIN,
+			persona: "bob",
 			entries: [userMessage("arreglá el login")],
 		})
 
 		assert.deepEqual(lines(store), [
 			"session-state · 2 sesiones · pendientes 0 · defectos 0 · detenidas 1",
-			"home-dona-Proyectos-beta · arreglá el login · en idle · 9 min sin avance · cwd /home/dona/Proyectos/beta",
-			"home-dona-Proyectos-alfa · Orquestador alfa · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa",
+			"persona bob · home-dona-Proyectos-beta · arreglá el login · en idle · 9 min sin avance · cwd /home/dona/Proyectos/beta",
+			"persona ada · home-dona-Proyectos-alfa · Orquestador alfa · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa",
 		])
 		assert.equal(SESSION_STATE_STALL_MS, 5 * MIN)
 	} finally {
@@ -166,6 +181,7 @@ test("two worktrees of one repository are told apart by their own cwd and worktr
 			sessionId: "01a27171-0000-7000-8000-000000000001",
 			cwd: "/home/dona/Proyectos/repo",
 			ageMs: 8 * MIN,
+			persona: "ada",
 			entries: [userMessage("trabajo en main"), worktree("/home/dona/Proyectos/repo", "01a27171-0000-7000-8000-000000000001")],
 		})
 		store.write({
@@ -174,6 +190,7 @@ test("two worktrees of one repository are told apart by their own cwd and worktr
 			sessionId: "01a27171-0000-7000-8000-000000000002",
 			cwd: "/home/dona/Proyectos/repo-worktrees/feature-x",
 			ageMs: 3 * MIN,
+			persona: "bob",
 			entries: [
 				userMessage("trabajo en el worktree"),
 				worktree("/home/dona/Proyectos/repo-worktrees/feature-x", "01a27171-0000-7000-8000-000000000002"),
@@ -185,13 +202,13 @@ test("two worktrees of one repository are told apart by their own cwd and worktr
 		assert.equal(report[0], "session-state · 2 sesiones · pendientes 0 · defectos 0 · detenidas 1")
 		assert.equal(
 			report[1],
-			"home-dona-Proyectos-repo · trabajo en main · en idle · 8 min sin avance · cwd /home/dona/Proyectos/repo",
+			"persona ada · home-dona-Proyectos-repo · trabajo en main · en idle · 8 min sin avance · cwd /home/dona/Proyectos/repo",
 		)
 		// The recorded worktree root differs from the session cwd, so the line carries both and the two sessions
 		// cannot be mistaken for one another.
 		assert.equal(
 			report[2],
-			"home-dona-Proyectos-repo-worktrees-feature-x · trabajo en el worktree · avanzando · 3 min sin avance · cwd /home/dona/Proyectos/repo-worktrees/feature-x · worktree /home/dona/Proyectos/repo",
+			"persona bob · home-dona-Proyectos-repo-worktrees-feature-x · trabajo en el worktree · avanzando · 3 min sin avance · cwd /home/dona/Proyectos/repo-worktrees/feature-x · worktree /home/dona/Proyectos/repo",
 		)
 	} finally {
 		cleanup(store)
@@ -205,6 +222,7 @@ test("a pending question carries its text and alternatives, and names the exact 
 			slug: ALFA,
 			sessionId: "01a27171-0000-7000-8000-0000000000aa",
 			ageMs: 12 * MIN,
+			persona: "ada",
 			entries: [userMessage("aplicar el tema"), assistantCall("call_1", "ask_user_choice", choice("¿Aplico el tema ahora?", ["Aplicar", "Solo mostrar", "Cancelar"]))],
 		})
 
@@ -212,7 +230,7 @@ test("a pending question carries its text and alternatives, and names the exact 
 		assert.equal(report[0], "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
 		assert.equal(
 			report[1],
-			"home-dona-Proyectos-alfa · aplicar el tema · pendiente · 12 min sin avance · cwd /home/dona/Proyectos/alfa",
+			"persona ada · home-dona-Proyectos-alfa · aplicar el tema · pendiente · 12 min sin avance · cwd /home/dona/Proyectos/alfa",
 		)
 		assert.equal(
 			report[2],
@@ -238,6 +256,7 @@ test("a questionnaire reports every question with its own alternatives", () => {
 			slug: ALFA,
 			sessionId: "01a27171-0000-7000-8000-0000000000bb",
 			ageMs: 7 * MIN,
+			persona: "ada",
 			entries: [
 				assistantCall(
 					"call_q",
@@ -267,6 +286,7 @@ test("a question without concrete alternatives is a session defect, never an ans
 			slug: ALFA,
 			sessionId: "01a27171-0000-7000-8000-0000000000cc",
 			ageMs: 9 * MIN,
+			persona: "ada",
 			entries: [assistantCall("call_open", "ask_user_choice", { question: "¿Qué hago?", options: [{ label: "Solo una", description: "d", value: "one" }] })],
 		})
 
@@ -274,7 +294,7 @@ test("a question without concrete alternatives is a session defect, never an ans
 		assert.equal(report[0], "session-state · 1 sesión · pendientes 0 · defectos 1 · detenidas 0")
 		assert.equal(
 			report[1],
-			"home-dona-Proyectos-alfa · sin tarea registrada · defecto · 9 min sin avance · cwd /home/dona/Proyectos/alfa",
+			"persona ada · home-dona-Proyectos-alfa · sin tarea registrada · defecto · 9 min sin avance · cwd /home/dona/Proyectos/alfa",
 		)
 		assert.equal(
 			report[2],
@@ -295,6 +315,7 @@ test("an ask with no options at all, or with blank labels, is a defect too", () 
 			sessionId: "01a27171-0000-7000-8000-0000000000dd",
 			file: "bare.jsonl",
 			ageMs: 9 * MIN,
+			persona: "ada",
 			entries: [assistantCall("call_bare", "ask_user_choice", { question: "¿Sí o no?" })],
 		})
 		store.write({
@@ -302,6 +323,7 @@ test("an ask with no options at all, or with blank labels, is a defect too", () 
 			sessionId: "01a27171-0000-7000-8000-0000000000de",
 			file: "blank.jsonl",
 			ageMs: 9 * MIN,
+			persona: "bob",
 			entries: [assistantCall("call_blank", "ask_user_choice", { question: "¿A o B?", options: [{ label: " ", description: "d", value: "a" }, { label: "", description: "d", value: "b" }] })],
 		})
 
@@ -319,6 +341,7 @@ test("an answered ask is not pending any more", () => {
 		store.write({
 			slug: ALFA,
 			ageMs: 9 * MIN,
+			persona: "ada",
 			entries: [
 				assistantCall("call_done", "ask_user_choice", choice("¿Sigo?", ["Sí", "No"])),
 				toolResult("call_done", "User selected: 1. Sí"),
@@ -327,7 +350,7 @@ test("an answered ask is not pending any more", () => {
 		const report = lines(store)
 		assert.deepEqual(report, [
 			"session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 1",
-			"home-dona-Proyectos-alfa · sin tarea registrada · en idle · 9 min sin avance · cwd /home/dona/Proyectos/alfa",
+			"persona ada · home-dona-Proyectos-alfa · sin tarea registrada · en idle · 9 min sin avance · cwd /home/dona/Proyectos/alfa",
 		])
 	} finally {
 		cleanup(store)
@@ -341,6 +364,7 @@ test("an ask abandoned on another branch is not pending on the active one", () =
 		store.write({
 			slug: ALFA,
 			ageMs: 9 * MIN,
+			persona: "ada",
 			entries: [
 				userMessage("empezar", "e1"),
 				{ ...assistantCall("call_orphan", "ask_user_choice", choice("¿Sigo?", ["Sí", "No"])), id: "e2" },
@@ -361,12 +385,13 @@ test("an open non-question tool call makes the session stuck, named in the line"
 		store.write({
 			slug: ALFA,
 			ageMs: 14 * MIN,
+			persona: "ada",
 			entries: [assistantCall("call_bash", "bash", { command: "node --test tests/" })],
 		})
 		const report = lines(store)
 		assert.equal(
 			report[1],
-			"home-dona-Proyectos-alfa · sin tarea registrada · pegado dentro de la llamada «bash» · 14 min sin avance · cwd /home/dona/Proyectos/alfa",
+			"persona ada · home-dona-Proyectos-alfa · sin tarea registrada · pegado dentro de la llamada «bash» · 14 min sin avance · cwd /home/dona/Proyectos/alfa",
 		)
 		// A session stuck inside a call is as stopped as a quiet one: both are counted as detenidas.
 		assert.equal(report[0], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 1")
@@ -382,21 +407,24 @@ test("the recorded task prefers the published state, then the session name, then
 			slug: ALFA,
 			file: "published.jsonl",
 			sessionId: "01a27171-0000-7000-8000-0000000000e1",
+			persona: "ada",
 			entries: [userMessage("prompt original"), sessionInfo("nombre"), publishedState({ objective: "implementar el watcher" })],
 		})
 		store.write({
 			slug: "--home-dona-Proyectos-beta--",
 			file: "named.jsonl",
 			sessionId: "01a27171-0000-7000-8000-0000000000e2",
+			persona: "bob",
 			entries: [userMessage("prompt original"), sessionInfo("Orquestador")],
 		})
 		store.write({
 			slug: "--home-dona-Proyectos-gamma--",
 			file: "plain.jsonl",
 			sessionId: "01a27171-0000-7000-8000-0000000000e3",
+			persona: "caro",
 			entries: [userMessage("arreglá el login")],
 		})
-		store.write({ slug: "--home-dona-Proyectos-delta--", file: "empty.jsonl", sessionId: "01a27171-0000-7000-8000-0000000000e4" })
+		store.write({ slug: "--home-dona-Proyectos-delta--", file: "empty.jsonl", sessionId: "01a27171-0000-7000-8000-0000000000e4", persona: "dani" })
 
 		const states = scanSessionStates(store.root, { nowMs: NOW }).sessions
 		const taskOf = (file: string): string | undefined => states.find((state) => state.file.endsWith(file))?.task
@@ -416,7 +444,7 @@ test("an unreadable project directory degrades to its own line and the readable 
 	}
 	const store = makeStore()
 	try {
-		store.write({ slug: ALFA, ageMs: 3 * MIN, entries: [userMessage("legible")] })
+		store.write({ slug: ALFA, ageMs: 3 * MIN, persona: "ada", entries: [userMessage("legible")] })
 		const locked = store.dir("--home-dona-Proyectos-locked--")
 		mkdirSync(locked, { recursive: true })
 		chmodSync(locked, 0o000)
@@ -425,7 +453,7 @@ test("an unreadable project directory degrades to its own line and the readable 
 		assert.equal(report[0], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0 · no disponible 1")
 		assert.equal(
 			report[1],
-			"home-dona-Proyectos-alfa · legible · avanzando · 3 min sin avance · cwd /home/dona/Proyectos/alfa",
+			"persona ada · home-dona-Proyectos-alfa · legible · avanzando · 3 min sin avance · cwd /home/dona/Proyectos/alfa",
 		)
 		assert.match(report[2], /^session-state · no disponible: --home-dona-Proyectos-locked--: EACCES/)
 	} finally {
@@ -441,11 +469,11 @@ test("an unreadable project directory degrades to its own line and the readable 
 test("an invalid session file is one line with the cause and drops no other session", () => {
 	const store = makeStore()
 	try {
-		store.write({ slug: ALFA, file: "good.jsonl", ageMs: 2 * MIN, entries: [userMessage("buena")] })
+		store.write({ slug: ALFA, file: "good.jsonl", ageMs: 2 * MIN, persona: "ada", entries: [userMessage("buena")] })
 		store.write({ slug: ALFA, file: "bad.jsonl", raw: '{"type":"session"' })
 		const report = lines(store)
 		assert.equal(report[0], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0 · no disponible 1")
-		assert.equal(report[1], "home-dona-Proyectos-alfa · buena · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa")
+		assert.equal(report[1], "persona ada · home-dona-Proyectos-alfa · buena · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa")
 		assert.match(report[2], /^session-state · no disponible: --home-dona-Proyectos-alfa--\/bad\.jsonl: /)
 	} finally {
 		cleanup(store)
@@ -457,8 +485,10 @@ test("a file without a session header is a failure, not a session", () => {
 	try {
 		store.write({ slug: ALFA, file: "headless.jsonl", raw: `${JSON.stringify(userMessage("sin cabecera"))}` })
 		const report = lines(store)
-		assert.equal(report[0], "session-state · sin sesiones en el store · no disponible 1")
+		// A store with no persona session and one broken file: the neutral line, then the failure, never hiding it.
+		assert.equal(report[0], `${NEUTRAL} · no disponible 1`)
 		assert.match(report[1], /^session-state · no disponible: .*headless\.jsonl: sin cabecera de sesión$/)
+		assert.equal(report.length, 2)
 	} finally {
 		cleanup(store)
 	}
@@ -474,7 +504,7 @@ test("a missing store raises its cause so the monitor degrades to one line", () 
 test("the threshold moves a session between advancing and idle without changing anything else", () => {
 	const store = makeStore()
 	try {
-		store.write({ slug: ALFA, ageMs: 6 * MIN, entries: [userMessage("quieta")] })
+		store.write({ slug: ALFA, ageMs: 6 * MIN, persona: "ada", entries: [userMessage("quieta")] })
 		assert.match(lines(store)[1], /· en idle · 6 min sin avance ·/)
 		assert.match(lines(store, { thresholdMs: 10 * MIN })[1], /· avanzando · 6 min sin avance ·/)
 	} finally {
@@ -485,7 +515,7 @@ test("the threshold moves a session between advancing and idle without changing 
 test("scanning and formatting never write to the store", () => {
 	const store = makeStore()
 	try {
-		const path = store.write({ slug: ALFA, ageMs: 20 * MIN, entries: [assistantCall("call_1", "ask_user_choice", choice("¿Sigo?", ["Sí", "No"]))] })
+		const path = store.write({ slug: ALFA, ageMs: 20 * MIN, persona: "ada", entries: [assistantCall("call_1", "ask_user_choice", choice("¿Sigo?", ["Sí", "No"]))] })
 		const before = { text: readFileSync(path, "utf8"), mtimeMs: statSync(path).mtimeMs }
 		const report = lines(store)
 		assert.equal(report.length, 4)
@@ -499,18 +529,140 @@ test("a reused reader sees an appended entry on the next scan", () => {
 	const store = makeStore()
 	try {
 		const reader = createSessionStateReader()
-		const path = store.write({ slug: ALFA, ageMs: 12 * MIN, entries: [userMessage("trabajando")] })
+		const path = store.write({
+			slug: ALFA,
+			ageMs: 12 * MIN,
+			entries: [userMessage("trabajando", "p1"), { ...personaEntry("ada"), id: "p2" }],
+		})
 		const first = reader.scan(store.root, { nowMs: NOW })
 		assert.equal(first.sessions[0].phase, "idle")
 		assert.equal(first.sessions[0].question, undefined)
 
-        const appended = readFileSync(path, "utf8").trimEnd()
-		const ask = chainEntries([userMessage("trabajando"), assistantCall("call_late", "ask_user_choice", choice("¿Termino?", ["Sí", "No"]))])
+		const appended = readFileSync(path, "utf8").trimEnd()
+		const ask = chainEntries([
+			{ ...userMessage("trabajando"), parentId: "p2" },
+			assistantCall("call_late", "ask_user_choice", choice("¿Termino?", ["Sí", "No"])),
+		])
 		writeFileSync(path, `${appended}\n${ask.map((entry) => JSON.stringify(entry)).join("\n")}\n`)
 		const second = reader.scan(store.root, { nowMs: NOW })
 		assert.equal(second.sessions[0].phase, "pending")
 		assert.equal(second.sessions[0].question?.items[0].options.length, 2)
 	} finally {
 		cleanup(store)
+	}
+})
+
+test("only the sessions with a persona entry are listed, and a session without one is not counted anywhere", () => {
+	const store = makeStore()
+	try {
+		store.write({
+			slug: ALFA,
+			file: "persona.jsonl",
+			sessionId: "01a27171-0000-7000-8000-0000000000f1",
+			cwd: "/home/dona/Proyectos/alfa",
+			ageMs: 2 * MIN,
+			entries: [userMessage("trabajo con persona")],
+			persona: "ada",
+		})
+		// Same project, a pending question and a stopped phase: if it leaked into the report, both the counts and one
+		// more line would show it.
+		store.write({
+			slug: ALFA,
+			file: "plain.jsonl",
+			sessionId: "01a27171-0000-7000-8000-0000000000f2",
+			cwd: "/home/dona/Proyectos/alfa",
+			ageMs: 20 * MIN,
+			entries: [userMessage("sesión sin persona"), assistantCall("call_sin_persona", "ask_user_choice", choice("¿Sigo?", ["Sí", "No"]))],
+		})
+
+		const report = lines(store)
+		assert.deepEqual(report, [
+			"session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0",
+			"persona ada · home-dona-Proyectos-alfa · trabajo con persona · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa",
+		])
+		assert.equal(report.filter((line) => line.includes("sesión sin persona")).length, 0)
+		assert.equal(report.filter((line) => line.includes("call_sin_persona")).length, 0)
+
+		const scan = scanSessionStates(store.root, { nowMs: NOW })
+		assert.equal(scan.sessions.length, 1)
+		assert.equal(scan.sessions[0]?.persona, "ada")
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("two persona sessions are each reported by their own persona", () => {
+	const store = makeStore()
+	try {
+		store.write({
+			slug: ALFA,
+			file: "ada.jsonl",
+			sessionId: "01a27171-0000-7000-8000-0000000000f3",
+			cwd: "/home/dona/Proyectos/alfa",
+			ageMs: 2 * MIN,
+			entries: [userMessage("revisar PRs")],
+			persona: "ada",
+		})
+		store.write({
+			slug: BETA,
+			file: "bob.jsonl",
+			sessionId: "01a27171-0000-7000-8000-0000000000f4",
+			cwd: "/home/dona/Proyectos/beta",
+			ageMs: 7 * MIN,
+			entries: [userMessage("arreglar el login")],
+			persona: "bob",
+		})
+
+		assert.deepEqual(lines(store), [
+			"session-state · 2 sesiones · pendientes 0 · defectos 0 · detenidas 1",
+			"persona bob · home-dona-Proyectos-beta · arreglar el login · en idle · 7 min sin avance · cwd /home/dona/Proyectos/beta",
+			"persona ada · home-dona-Proyectos-alfa · revisar PRs · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa",
+		])
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("a persona entry the session navigated away from, or one that was cleared, does not list it", () => {
+	const store = makeStore()
+	try {
+		// e1 → persona (e2) → the session navigated away: e3 hangs off e1, so the persona entry is off-branch.
+		store.write({
+			slug: ALFA,
+			file: "branch.jsonl",
+			ageMs: 3 * MIN,
+			entries: [userMessage("empezar", "e1"), { ...personaEntry("ada"), id: "e2" }, { ...userMessage("otra rama", "e3"), parentId: "e1" }],
+		})
+		// The package clears a persona by appending `{ id: null }`, so a cleared session is not a persona session.
+		store.write({
+			slug: ALFA,
+			file: "cleared.jsonl",
+			ageMs: 9 * MIN,
+			entries: [userMessage("sin persona otra vez")],
+			persona: null,
+		})
+
+		const report = lines(store)
+		assert.deepEqual(report, [NEUTRAL])
+		assert.equal(scanSessionStates(store.root, { nowMs: NOW }).sessions.length, 0)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("with no persona session anywhere the report is exactly one neutral line", () => {
+	const store = makeStore()
+	const empty = makeStore()
+	try {
+		store.write({ slug: ALFA, ageMs: 3 * MIN, entries: [userMessage("sin persona")] })
+		store.write({ slug: BETA, ageMs: 9 * MIN, entries: [userMessage("tampoco")] })
+
+		assert.deepEqual(lines(store), [NEUTRAL])
+		// An empty store is the same neutral line, not a degraded one and not an empty widget.
+		assert.deepEqual(lines(empty), [NEUTRAL])
+		assert.equal(NEUTRAL.includes("no disponible"), false)
+	} finally {
+		cleanup(store)
+		cleanup(empty)
 	}
 })

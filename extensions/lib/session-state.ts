@@ -1,6 +1,22 @@
 /**
  * Read-only view of the Pi session store, and the report of what each session is doing.
  *
+ * ## Only persona sessions (S14)
+ *
+ * The store carries every Pi session, but the report is not a census of it: it lists only the sessions that chose a
+ * persona with the `pi-session-personas-gs` package, identified by that persona. The choice is a custom session entry,
+ * `{type: "custom", customType: "pi-session-personas-gs.persona", data: { id }}`
+ * (`extensions/session-persona.ts:16` in that package: appended at `:207` when a persona is chosen, `:199` appends
+ * `{ id: null }` to clear it, and `pi.setSessionName(persona.name)` at `:208` makes the persona name the session
+ * name). Only the last such entry on the active branch counts, so a persona the session navigated away from — or one
+ * it cleared — does not count. A session without that entry is not listed and not counted anywhere; when no persona
+ * session is left the report is one neutral line. The scan itself still walks the whole store (every project folder,
+ * every worktree): the persona narrows what is reported, never where it looks.
+ *
+ * The entry persists the persona `id` (the lowercased persona file stem: `dona`, `orquestador`), so that is what the
+ * line shows; the persona's display name is the session name the same command sets, which the task field already
+ * carries.
+ *
  * ## The store this reads
  *
  * Every session is one JSONL file under `<sessions root>/<project folder>/*.jsonl`, where the project folder is the
@@ -73,6 +89,12 @@ export const SESSION_STATE_STALL_MS = 5 * 60_000
 export const SESSION_STATE_INTERVAL_ENV = "GS_MONITOR_SESSION_STATE_INTERVAL_MS"
 export const SESSION_STATE_STALL_ENV = "GS_MONITOR_SESSION_STATE_STALL_MS"
 
+/**
+ * The custom session entry the `pi-session-personas-gs` package appends when a persona is chosen
+ * (`extensions/session-persona.ts:16` there): `data.id` names the persona, and `{ id: null }` clears it.
+ */
+export const PERSONA_ENTRY = "pi-session-personas-gs.persona"
+
 const SESSION_FILE_SUFFIX = ".jsonl"
 /** The tools that ask a human; their calls are the ones that can be pending. */
 const ASK_TOOL = /^ask_user/
@@ -96,6 +118,8 @@ export interface SessionQuestion {
 }
 
 export interface SessionState {
+	/** The persona of the session, as the persona package persisted it: the persona `id`. */
+	persona: string
 	/** The project label: the session folder without its dashes. */
 	project: string
 	/** The project folder name as it appears in the store. */
@@ -148,6 +172,8 @@ interface ParsedSession {
 	cwd: string | undefined
 	worktree: string | undefined
 	publishedTask: string | undefined
+	/** The last persona entry of the active branch; `undefined` when the session never chose one or cleared it. */
+	personaId: string | undefined
 	name: string | undefined
 	firstUserText: string | undefined
 	/** The last ask call on the active branch that has no result yet. */
@@ -194,7 +220,10 @@ export function createSessionStateReader(): SessionStateReader {
 							continue
 						}
 					}
-					sessions.push(stateOf(group.folder, file, stats.mtimeMs, parsed.parsed, { nowMs, thresholdMs }))
+					const state = stateOf(group.folder, file, stats.mtimeMs, parsed.parsed, { nowMs, thresholdMs })
+					// S14: a session without a persona entry is not listed and not counted anywhere.
+					if (state === undefined) continue
+					sessions.push(state)
 				}
 			}
 			return { sessions: sortSessions(sessions), failures }
@@ -208,9 +237,10 @@ export function scanSessionStates(root: string, options: SessionStateOptions = {
 }
 
 /**
- * The status line plus one line per session, with the question and the alternatives of a pending one and the defect
- * of one that cannot be answered. Failures are appended as their own "no disponible" lines, so a broken folder never
- * hides the readable sessions.
+ * The status line plus one line per persona session, with the question and the alternatives of a pending one and the
+ * defect of one that cannot be answered. With no persona session at all the whole report is one neutral line saying
+ * so — never an empty widget, never a degraded line. Failures are appended as their own "no disponible" lines, so a
+ * broken folder never hides the readable sessions.
  */
 export function formatSessionStateLines(
 	scan: SessionStateScan,
@@ -221,7 +251,7 @@ export function formatSessionStateLines(
 	const stopped = count("idle") + count("stalled")
 	const header =
 		scan.sessions.length === 0
-			? `${command} · sin sesiones en el store`
+			? `${command} · sin sesiones con persona · ninguna sesión del store tiene la entrada ${PERSONA_ENTRY}`
 			: `${command} · ${scan.sessions.length} ${scan.sessions.length === 1 ? "sesión" : "sesiones"} · pendientes ${count("pending")} · defectos ${count("defect")} · detenidas ${stopped}`
 	const lines = [scan.failures.length === 0 ? header : `${header} · no disponible ${scan.failures.length}`]
 	for (const session of scan.sessions) {
@@ -235,14 +265,14 @@ export function formatSessionStateLines(
 	return lines
 }
 
-/** `<project> · <task> · <phase> · <N> min sin avance · cwd <cwd>[ · worktree <root>]`. */
+/** `persona <id> · <project> · <task> · <phase> · <N> min sin avance · cwd <cwd>[ · worktree <root>]`. */
 function sessionLine(session: SessionState): string {
 	const task = session.task ?? "sin tarea registrada"
 	const phase =
 		session.phase === "stalled" ? `pegado dentro de la llamada «${openToolOf(session)}»` : PHASE_LABEL[session.phase]
 	const cwd = session.cwd ?? "desconocido"
 	const worktree = session.worktree === undefined ? "" : ` · worktree ${session.worktree}`
-	return `${session.project} · ${task} · ${phase} · ${session.minutes} min sin avance · cwd ${cwd}${worktree}`
+	return `persona ${session.persona} · ${session.project} · ${task} · ${phase} · ${session.minutes} min sin avance · cwd ${cwd}${worktree}`
 }
 
 const PHASE_LABEL: Record<Exclude<SessionPhase, "stalled">, string> = {
@@ -323,7 +353,9 @@ function stateOf(
 	fileMtimeMs: number,
 	parsed: ParsedSession,
 	options: { nowMs: number; thresholdMs: number },
-): SessionState {
+): SessionState | undefined {
+	// S14: the persona entry is the gate — without it the session is not reported at all.
+	if (parsed.personaId === undefined) return undefined
 	const idleMs = Math.max(0, options.nowMs - fileMtimeMs)
 	const ask = parsed.openAsk
 	const phase: SessionPhase =
@@ -337,6 +369,7 @@ function stateOf(
 					? "idle"
 					: "stalled"
 	const state: SessionState = {
+		persona: parsed.personaId,
 		project: folder.length === 0 ? "sin proyecto" : projectFromSessionsDir(folder),
 		folder,
 		file,
@@ -406,6 +439,7 @@ function parseSessionFile(file: string): ParsedSession {
 		cwd: textOf(header.cwd),
 		worktree: undefined,
 		publishedTask: undefined,
+		personaId: undefined,
 		name: undefined,
 		firstUserText: undefined,
 		openAsk: undefined,
@@ -424,6 +458,12 @@ function parseSessionFile(file: string): ParsedSession {
 		const onActive = id === undefined || active.has(id)
 		if (entry.type === "custom") {
 			const data = entry.data as Record<string, unknown> | undefined
+			// Only the active branch decides the persona: `{ id: null }` is the package's "clear", so a later entry wins
+			// like any other, and an entry the session navigated away from is not the current one.
+			if (entry.customType === PERSONA_ENTRY && onActive) {
+				const id = data?.id
+				parsed.personaId = typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined
+			}
 			if (entry.customType === "gentle-pi.session-worktree/v1") {
 				const root = textOf(data?.root)
 				if (root !== undefined) parsed.worktree = root
