@@ -1,0 +1,243 @@
+#!/usr/bin/env node
+/**
+ * gs-tab — open a new kitty tab running gentle-shell and activate a persona in it.
+ *
+ * `gs-tab <persona>` validates the persona against the markdown files the persona package discovers
+ * (`<cwd>/.pi/personas` and the agent home personas directory), asks kitty for a new tab running
+ * `gentle-shell`, waits (bounded) until that session is up, and then types
+ * `/gentle:session-persona <persona>` into it. With no argument or an unknown persona it prints the
+ * usage to stderr and opens nothing. Any failure after the tab exists closes that tab again, prints one
+ * line to stderr and exits non-zero, so no half-open session is left behind.
+ *
+ * Node builtins only: kitty is driven through `child_process.execFile` with a timeout per command.
+ */
+
+import { execFile } from "node:child_process"
+import { readdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+
+/** Command typed into the new session to activate the persona (spec S17). */
+const PERSONA_COMMAND = "/gentle:session-persona"
+const KITTEN = "kitten"
+const GENTLE_SHELL = "gentle-shell"
+
+export const USAGE = `Uso: gs-tab <persona> — abre una pestaña nueva de kitty con ${GENTLE_SHELL} y activa la persona: ${PERSONA_COMMAND} <persona>.`
+
+const PERSONA_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const COMMAND_TIMEOUT_MS = 5000
+const POLL_INTERVAL_MS = 250
+/** 80 polls of 250 ms: the new session has 20 s to come up. */
+const MAX_POLLS = 80
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+
+/**
+ * The single argument must be one persona name. Syntax only: whether a persona with that name exists is
+ * decided by `planLaunch` against the discovered persona ids.
+ */
+export function parseArguments(argv) {
+	const args = argv.map((argument) => argument.trim())
+	if (args.length !== 1) return { usage: USAGE }
+	const persona = args[0] ?? ""
+	if (!PERSONA_PATTERN.test(persona)) return { usage: USAGE }
+	return { persona }
+}
+
+/** Either a usage line (nothing is opened) or the persona to activate. */
+export function planLaunch(argv, personas) {
+	const parsed = parseArguments(argv)
+	if (parsed.usage !== undefined) return { usage: parsed.usage }
+	const available = [...personas]
+	if (!available.includes(parsed.persona)) {
+		return {
+			usage: `${USAGE} Persona desconocida: ${parsed.persona}. Disponibles: ${available.join(", ") || "ninguna"}.`,
+		}
+	}
+	return { persona: parsed.persona }
+}
+
+export function personaCommand(persona) {
+	return `${PERSONA_COMMAND} ${persona}`
+}
+
+/** Project personas first, then the agent home: the same roots the persona package reads. */
+export function personaSearchDirs(cwd, env) {
+	const home = env?.GENTLE_PI_AGENT_HOME?.trim() || join(homedir(), ".gentle-shell", "agent")
+	return [join(cwd, ".pi", "personas"), join(home, "personas")]
+}
+
+/** Persona ids are the markdown file stems; hidden and non-markdown files are ignored. */
+export function personaIds(files) {
+	return files
+		.filter((file) => file.endsWith(".md") && !file.startsWith(".") && file.length > 3)
+		.map((file) => file.slice(0, -3))
+}
+
+/** Every persona id under the given directories, project first and without duplicates. */
+export function readPersonaIds(dirs) {
+	const found = []
+	for (const dir of dirs) {
+		let files
+		try {
+			files = readdirSync(dir)
+		} catch {
+			continue
+		}
+		for (const id of personaIds(files)) {
+			if (!found.includes(id)) found.push(id)
+		}
+	}
+	return found
+}
+
+/** The `kitten @` prefix, or undefined when this process has no kitty remote-control socket. */
+export function kittyBaseArgs(env) {
+	const socket = env?.KITTY_LISTEN_ON?.trim()
+	if (socket === undefined || socket.length === 0) return undefined
+	return ["@", "--to", socket]
+}
+
+export function buildLaunchArgs(env) {
+	const base = kittyBaseArgs(env)
+	if (base === undefined) return undefined
+	return [...base, "launch", "--type=tab", GENTLE_SHELL]
+}
+
+export function buildLsArgs(env) {
+	const base = kittyBaseArgs(env)
+	if (base === undefined) return undefined
+	return [...base, "ls", "--output-format", "json"]
+}
+
+export function buildGetTextArgs(env, windowId) {
+	const base = kittyBaseArgs(env)
+	if (base === undefined) return undefined
+	return [...base, "get-text", "--match", `id:${windowId}`]
+}
+
+export function buildSendTextArgs(env, windowId, text) {
+	const base = kittyBaseArgs(env)
+	if (base === undefined) return undefined
+	return [...base, "send-text", "--match", `id:${windowId}`, text]
+}
+
+export function buildSendKeyArgs(env, windowId, key) {
+	const base = kittyBaseArgs(env)
+	if (base === undefined) return undefined
+	return [...base, "send-key", "--match", `id:${windowId}`, key]
+}
+
+export function buildCloseWindowArgs(env, windowId) {
+	const base = kittyBaseArgs(env)
+	if (base === undefined) return undefined
+	return [...base, "close-window", "--match", `id:${windowId}`]
+}
+
+/** `kitten @ launch` prints the id of the window it created. */
+export function parseWindowId(stdout) {
+	const match = /^\s*(\d+)\s*$/.exec(typeof stdout === "string" ? stdout : "")
+	return match === null ? undefined : Number(match[1])
+}
+
+async function main(argv) {
+	const cwd = process.cwd()
+	const plan = planLaunch(argv, readPersonaIds(personaSearchDirs(cwd, process.env)))
+	if (plan.usage !== undefined) {
+		fail(plan.usage, 2)
+		return
+	}
+
+	const env = process.env
+	if (kittyBaseArgs(env) === undefined) {
+		fail("kitty no expone control remoto (KITTY_LISTEN_ON ausente); configura listen_on y reinicia kitty", 1)
+		return
+	}
+
+	const launch = await run(KITTEN, buildLaunchArgs(env))
+	if (launch.ok !== true) {
+		fail(`no se pudo abrir la pestaña: ${cause(launch)}`, 1)
+		return
+	}
+	const windowId = parseWindowId(launch.stdout)
+	if (windowId === undefined) {
+		fail(`kitten @ launch no devolvió la ventana: ${cause(launch)}`, 1)
+		return
+	}
+
+	try {
+		await waitForSession(env, windowId)
+		const text = await run(KITTEN, buildSendTextArgs(env, windowId, personaCommand(plan.persona)))
+		if (text.ok !== true) throw new Error(`no se pudo escribir la persona: ${cause(text)}`)
+		const enter = await run(KITTEN, buildSendKeyArgs(env, windowId, "Enter"))
+		if (enter.ok !== true) throw new Error(`no se pudo enviar Enter: ${cause(enter)}`)
+	} catch (error) {
+		await run(KITTEN, buildCloseWindowArgs(env, windowId))
+		fail(errorMessage(error), 1)
+	}
+}
+
+/** Polls the new window until its screen is non-empty and unchanged between two polls. Bounded. */
+async function waitForSession(env, windowId) {
+	let previous
+	for (let poll = 0; poll < MAX_POLLS; poll += 1) {
+		const listed = await run(KITTEN, buildLsArgs(env))
+		if (listed.ok !== true) throw new Error(`no se pudo leer el estado de kitty: ${cause(listed)}`)
+		const screen = await run(KITTEN, buildGetTextArgs(env, windowId))
+		if (screen.ok === true) {
+			const text = screen.stdout.trim()
+			if (text.length > 0 && text === previous) return
+			previous = text
+		}
+		await sleep(POLL_INTERVAL_MS)
+	}
+	throw new Error(`la sesión no llegó a estar lista en ${Math.round((MAX_POLLS * POLL_INTERVAL_MS) / 1000)} s`)
+}
+
+function run(command, args) {
+	if (args === undefined) return Promise.resolve({ ok: false, stdout: "", stderr: "kitty no disponible" })
+	return new Promise((resolveRun) => {
+		execFile(
+			command,
+			args,
+			{ timeout: COMMAND_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES },
+			(error, stdout, stderr) => {
+				const output = typeof stdout === "string" ? stdout : ""
+				const errors = typeof stderr === "string" ? stderr : ""
+				if (error !== null) {
+					resolveRun({ ok: false, stdout: output, stderr: errors.length > 0 ? errors : error.message })
+					return
+				}
+				resolveRun({ ok: true, stdout: output, stderr: errors })
+			},
+		)
+	})
+}
+
+function cause(result) {
+	const lines = `${result.stderr}\n${result.stdout}`
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0)
+	return lines[0] ?? "causa desconocida"
+}
+
+function errorMessage(error) {
+	return error instanceof Error ? error.message : String(error)
+}
+
+function sleep(ms) {
+	return new Promise((resolveSleep) => {
+		setTimeout(resolveSleep, ms)
+	})
+}
+
+function fail(message, code) {
+	process.stderr.write(`${message}\n`)
+	process.exitCode = code
+}
+
+const invoked = process.argv[1] === undefined ? "" : resolve(process.argv[1])
+if (invoked === fileURLToPath(import.meta.url)) {
+	void main(process.argv.slice(2))
+}
