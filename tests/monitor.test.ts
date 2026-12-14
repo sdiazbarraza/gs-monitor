@@ -114,6 +114,7 @@ function makePi() {
 			registered.push(handler)
 			handlers.set(event, registered)
 		},
+		sendMessage() {},
 	}
 	return {
 		api,
@@ -167,6 +168,16 @@ function cleanup(store: Store): void {
 	rmSync(store.root, { recursive: true, force: true })
 }
 
+/** The environment of a session-monitor activation: every store under the temporary root, never the real home. */
+function sessionEnv(store: Store, extra: Record<string, string> = {}): Record<string, string> {
+	return {
+		GS_MONITOR_SESSIONS_DIR: store.root,
+		GS_MONITOR_SUBAGENT_TASKS_DIR: join(store.root, "tasks"),
+		GS_MONITOR_PROGRESS_DIR: join(store.root, "progress"),
+		...extra,
+	}
+}
+
 function prExec(result: () => unknown, calls: { command: string; args: string[] }[] = []): Exec {
 	return async (command, args): Promise<ExecResult> => {
 		calls.push({ command, args: [...args] })
@@ -182,7 +193,7 @@ test("both extensions export an activation function that registers its command",
 	const store = makeStore()
 	try {
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: makeTimers().timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: makeTimers().timers, now: () => NOW })
 		prMonitor(pi.api as never, { env: {}, exec: prExec([]), timers: makeTimers().timers })
 		assert.deepEqual([...pi.commands.keys()], ["session-monitor", "pr-monitor"])
 	} finally {
@@ -196,7 +207,7 @@ test("a session starts with both monitors disabled and nothing displayed", () =>
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		prMonitor(pi.api as never, { env: {}, exec: prExec([]), timers: timers.timers })
 
 		assert.equal(timers.list.length, 0)
@@ -207,20 +218,22 @@ test("a session starts with both monitors disabled and nothing displayed", () =>
 	}
 })
 
-test("/session-monitor on renders the first refresh at once and schedules a 30 s refresh", async () => {
+test("/session-monitor on refreshes at once, schedules a 30 s refresh and paints no raw report (S21)", async () => {
 	const store = makeStore()
 	try {
 		store.write({ dir: "--home-dona-Proyectos-koru--", file: "a.jsonl", cwd: KORU_CWD, mtimeMs: NOW - 5_000 })
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		const ctx = makeContext(ui, KORU_CWD, join(store.root, "--home-dona-Proyectos-koru--"))
 
 		await pi.run("session-monitor", "on", ctx)
 
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 1 sesión con actividad")
-		assert.deepEqual(ui.lastWidget("session-monitor"), ["koru · 15:00"])
+		// The first cycle ran (it painted its nothing) and the timer is scheduled.
+		assert.ok(ui.statuses.length + ui.widgets.length > 0, "the first cycle must render")
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
+		assert.equal(ui.lastWidget("session-monitor"), undefined)
 		assert.equal(timers.live().length, 1)
 		assert.equal(timers.live()[0]?.ms, 30_000)
 		assert.equal(timers.live()[0]?.unrefed, true)
@@ -257,7 +270,7 @@ test("the poll intervals come from the environment overrides", async () => {
 		const timers = makeTimers()
 		const pi = makePi()
 		sessionMonitor(pi.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: store.root, GS_MONITOR_SESSIONS_INTERVAL_MS: "5000" },
+			env: sessionEnv(store, { GS_MONITOR_SESSIONS_INTERVAL_MS: "5000" }),
 			timers: timers.timers,
 			now: () => NOW,
 		})
@@ -280,24 +293,32 @@ test("the poll intervals come from the environment overrides", async () => {
 	}
 })
 
-test("a periodic refresh updates the status without another command", async () => {
+test("a periodic refresh re-reads the store without another command", async () => {
 	const store = makeStore()
 	try {
-		store.write({ dir: "--home-dona-Proyectos-koru--", file: "a.jsonl", cwd: KORU_CWD, mtimeMs: NOW - 5_000 })
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
-		const ctx = makeContext(ui, KORU_CWD, store.root)
+		const sessions = join(store.root, "sessions")
+		sessionMonitor(pi.api as never, {
+			env: { ...sessionEnv(store), GS_MONITOR_SESSIONS_DIR: sessions },
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		const ctx = makeContext(ui, KORU_CWD, sessions)
 
 		await pi.run("session-monitor", "on", ctx)
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 1 sesión con actividad")
+		assert.match(ui.lastStatus("session-monitor") ?? "", /^session-monitor · no disponible: .*ENOENT/)
 
-		store.write({ dir: "--home-dona-Proyectos-koru--", file: "b.jsonl", cwd: "/home/dona/Proyectos/otro", mtimeMs: NOW })
+		// The store appears: the next cycle clears the line, without another command.
+		mkdirSync(join(sessions, "--home-dona-Proyectos-koru--"), { recursive: true })
+		writeFileSync(
+			join(sessions, "--home-dona-Proyectos-koru--", "a.jsonl"),
+			`${JSON.stringify({ type: "session", version: 3, id: "s", timestamp: "2026-12-11T18:00:00.000Z", cwd: KORU_CWD })}\n`,
+		)
 		await timers.tick()
 
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 2 sesiones con actividad")
-		assert.deepEqual(ui.lastWidget("session-monitor"), ["otro · 15:00", "koru · 15:00"])
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
 	} finally {
 		cleanup(store)
 	}
@@ -330,7 +351,7 @@ test("/session-monitor off clears its timer and its status line", async () => {
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 
 		await pi.run("session-monitor", "on", ctx)
@@ -352,7 +373,7 @@ test("/pr-monitor off clears its timer and never touches session-monitor", async
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		prMonitor(pi.api as never, { env: {}, exec: prExec([]), timers: timers.timers })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 
@@ -364,7 +385,8 @@ test("/pr-monitor off clears its timer and never touches session-monitor", async
 
 		assert.equal(timers.live().length, 1)
 		assert.equal(ui.lastStatus("pr-monitor"), undefined)
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 1 sesión con actividad")
+		// S21: `session-monitor` has nothing to paint, so turning `pr-monitor` off cannot have touched it.
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
 	} finally {
 		cleanup(store)
 	}
@@ -376,7 +398,7 @@ test("no argument and an unknown argument print the usage and change nothing", a
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 
 		await pi.run("session-monitor", "", ctx)
@@ -400,7 +422,7 @@ test("an unknown argument leaves an active monitor active and unchanged", async 
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 
 		await pi.run("session-monitor", "on", ctx)
@@ -409,7 +431,8 @@ test("an unknown argument leaves an active monitor active and unchanged", async 
 
 		assert.equal(timers.live().length, 1)
 		assert.equal(ui.statuses.length, before)
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 1 sesión con actividad")
+		// S21: an active monitor with nothing to report paints nothing, before and after the unknown argument.
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
 	} finally {
 		cleanup(store)
 	}
@@ -421,7 +444,7 @@ test("activating twice keeps a single timer", async () => {
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 
 		await pi.run("session-monitor", "on", ctx)
@@ -440,7 +463,7 @@ test("an unreadable sessions directory keeps the monitor active and reports one 
 		const timers = makeTimers()
 		const pi = makePi()
 		sessionMonitor(pi.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: join(store.root, "missing") },
+			env: sessionEnv({ root: join(store.root, "missing") } as Store),
 			timers: timers.timers,
 			now: () => NOW,
 		})
@@ -499,7 +522,7 @@ test("session_shutdown stops every monitor and clears both status lines", async 
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		prMonitor(pi.api as never, { env: {}, exec: prExec([]), timers: timers.timers })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 
@@ -522,7 +545,7 @@ test("a new session instance starts disabled even when another instance was acti
 		const first = makePi()
 		const firstTimers = makeTimers()
 		sessionMonitor(first.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: store.root },
+			env: sessionEnv(store),
 			timers: firstTimers.timers,
 			now: () => NOW,
 		})
@@ -533,7 +556,7 @@ test("a new session instance starts disabled even when another instance was acti
 		const secondTimers = makeTimers()
 		const second = makePi()
 		sessionMonitor(second.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: store.root },
+			env: sessionEnv(store),
 			timers: secondTimers.timers,
 			now: () => NOW,
 		})
@@ -553,7 +576,7 @@ test("activating a monitor writes nothing to the session store", async () => {
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionMonitor(pi.api as never, { env: { GS_MONITOR_SESSIONS_DIR: store.root }, timers: timers.timers, now: () => NOW })
+		sessionMonitor(pi.api as never, { env: sessionEnv(store), timers: timers.timers, now: () => NOW })
 		prMonitor(pi.api as never, { env: {}, exec: prExec([]), timers: timers.timers })
 		const ctx = makeContext(ui, KORU_CWD, store.root)
 

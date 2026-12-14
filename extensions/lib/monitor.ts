@@ -48,11 +48,24 @@ export interface MonitorOptions<Ctx extends MonitorContext> {
 	intervalMs: number
 	refresh(ctx: Ctx): Promise<string[]>
 	timers?: MonitorTimers
+	/**
+	 * What an empty refresh paints. `degrade` (the default) is the historical behaviour: a read that produced
+	 * nothing is reported as `no disponible: sin datos`. `clear` paints nothing at all, for a monitor whose only
+	 * content is conditional (a pending-prompt mark or a degradation line) and that must not invent a line.
+	 */
+	emptyMode?: "degrade" | "clear"
 }
 
 export interface Monitor<Ctx extends MonitorContext> {
 	start(ctx: Ctx): Promise<void>
 	stop(): void
+	/** Whether the monitor is running: started, and not stopped since. */
+	isActive(): boolean
+	/**
+	 * Refresh and render again right away, for state that changed outside the timer (a blocking prompt that started
+	 * or ended). A no-op while the monitor is stopped, so it can never add a line after `off`.
+	 */
+	renderNow(): Promise<void>
 }
 
 /** First non-empty line of a message: everything shown to the human stays on one line. */
@@ -85,6 +98,15 @@ export function createMonitor<Ctx extends MonitorContext>(options: MonitorOption
 	let refreshing = false
 
 	function render(ctx: Ctx, lines: string[]): void {
+		if (lines.length === 0 && options.emptyMode === "clear") {
+			try {
+				ctx.ui.setStatus(options.key, undefined)
+				ctx.ui.setWidget(options.key, undefined)
+			} catch {
+				// Same reason as below: clearing must not throw into the session.
+			}
+			return
+		}
 		const shown = lines.length > 0 ? lines : [degradedLine(options.key, "sin datos")]
 		try {
 			ctx.ui.setStatus(options.key, shown[0])
@@ -151,5 +173,13 @@ export function createMonitor<Ctx extends MonitorContext>(options: MonitorOption
 	return {
 		start,
 		stop,
+		isActive() {
+			return current !== undefined
+		},
+		async renderNow() {
+			const ctx = current
+			if (ctx === undefined) return
+			await refresh(ctx)
+		},
 	}
 }

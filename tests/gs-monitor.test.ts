@@ -32,6 +32,8 @@ interface FakeUI {
 	notices: { message: string; level?: string }[]
 	lastStatus(key: string): string | undefined
 	lastWidget(key: string): string[] | undefined
+	/** Every text this session's UI ever painted for one key, statuses and widget lines alike. */
+	painted(key: string): string[]
 }
 
 function makeUI(): FakeUI {
@@ -59,6 +61,11 @@ function makeUI(): FakeUI {
 		},
 		lastWidget(key) {
 			return widgets.filter((entry) => entry.key === key).at(-1)?.lines
+		},
+		painted(target) {
+			const texts = statuses.filter((item) => item.key === target).map((item) => item.text)
+			const lines = widgets.filter((item) => item.key === target).flatMap((item) => item.lines ?? [])
+			return [...texts, ...lines].filter((text): text is string => typeof text === "string")
 		},
 	}
 }
@@ -247,20 +254,33 @@ test("the aggregator registers one command, keeps every alias, and touches no to
 			5,
 			"one command per monitor plus the aggregator",
 		)
-		assert.equal(harness.pi.used.some((entry) => entry.startsWith("on:") && entry !== "on:session_shutdown"), false)
+		assert.equal(harness.pi.used.some((entry) => entry.startsWith("registerTool:")), false)
+		// The only events are the session teardown plus the blocking-prompt lifecycle `session-monitor` announces and
+		// answers (S15-S20); no tool surface is reached from any of them.
+		assert.deepEqual([...new Set(harness.pi.used.filter((entry) => entry.startsWith("on:")))].sort(), [
+			"on:message_start",
+			"on:session_shutdown",
+			"on:ui_prompt_end",
+			"on:ui_prompt_start",
+		])
 	} finally {
 		cleanup(store)
 	}
 })
 
-test("`on` starts exactly the four monitors, each with its own timer and its own line", async () => {
+test("`on` starts exactly the four monitors, each with its own timer, and each paints its own line", async () => {
 	const store = makeStore()
 	try {
 		const harness = activate({ store })
 		await harness.pi.run("gs-monitor", "on", harness.ctx)
 
 		assert.equal(harness.timers.live().length, 4)
-		for (const key of KEYS) assert.notEqual(harness.ui.lastStatus(key), undefined, `${key} must show its own line`)
+		// S21: `session-monitor` paints nothing until a prompt is pending or a read fails.
+		for (const key of ["pr-monitor", "subagent-watch", "session-state"]) {
+			assert.notEqual(harness.ui.lastStatus(key), undefined, `${key} must show its own line`)
+		}
+		assert.equal(harness.ui.lastStatus("session-monitor"), undefined)
+		assert.equal(harness.ui.lastWidget("session-monitor"), undefined)
 		assert.equal(harness.ui.notices.at(-1)?.message, "gs-monitor activado: 4 de 4 monitores.")
 		assert.equal(harness.ui.notices.at(-1)?.level, "info")
 		assert.equal(harness.ui.lastStatus("session-state"), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
@@ -333,7 +353,7 @@ test("a monitor that fails to start degrades to its own line and the other three
 			harness.ui.lastStatus("session-state"),
 			"session-state · no disponible: el temporizador de 1111 ms no arranca",
 		)
-		for (const key of ["session-monitor", "pr-monitor", "subagent-watch"]) {
+		for (const key of ["pr-monitor", "subagent-watch"]) {
 			assert.notEqual(harness.ui.lastStatus(key), undefined, `${key} must still be on`)
 		}
 		assert.equal(
@@ -401,7 +421,9 @@ test("a monitor still starts alone through its own command, without the aggregat
 		await pi.run("session-monitor", "on", { cwd: REPO, ui: ui.ui })
 
 		assert.equal(timers.live().length, 1)
-		assert.notEqual(ui.lastStatus("session-monitor"), undefined)
+		// S21: with no prompt pending and no failure there is nothing to paint.
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
+		assert.equal(ui.painted("session-monitor").length, 0)
 		assert.equal(ui.lastStatus("pr-monitor"), undefined)
 	} finally {
 		cleanup(store)

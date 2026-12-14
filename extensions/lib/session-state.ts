@@ -106,6 +106,12 @@ export type SessionPhase = "advancing" | "idle" | "stalled" | "pending" | "defec
 
 export interface SessionChoice {
 	label: string
+	/**
+	 * The description the ask tool recorded with the label. `ask_user_choice` requires one per option
+	 * (`gentle-pi/extensions/ask-user-choice.ts:17-24`) and it is part of what the prompt offers: it is where the
+	 * risk of an option is usually named, so it travels with the alternative (S17).
+	 */
+	description?: string
 }
 
 export interface SessionQuestion {
@@ -134,6 +140,8 @@ export interface SessionState {
 	task: string | undefined
 	/** The tool call a `stalled` session is inside, if the record names one. */
 	openTool: string | undefined
+	/** The last tool call the active branch records, open or already answered: the last observed step. */
+	lastStep: string | undefined
 	/** The asking tool of a `pending` or `defect` session. */
 	questionTool: string | undefined
 	lastActivityMs: number
@@ -166,6 +174,20 @@ export interface SessionStateReader {
 	scan(root: string, options?: SessionStateOptions): SessionStateScan
 }
 
+/**
+ * What the session file of the *current* process leaves open, for the session's own prompt announcement (S15): the
+ * persona persisted by the persona package, the ask call with the alternatives it offered, and the non-ask call that
+ * is still open (`gentle_review`, whose consent UI is a human decision).
+ */
+export interface OpenSessionPrompt {
+	sessionId: string
+	persona: string | undefined
+	openTool: string | undefined
+	openAsk:
+		| { tool: string; items: { text: string; options: SessionChoice[] }[]; defect: string | undefined; questionText: string }
+		| undefined
+}
+
 /** What one session file says, once parsed. */
 interface ParsedSession {
 	sessionId: string
@@ -182,6 +204,8 @@ interface ParsedSession {
 		| undefined
 	/** The last non-ask tool call on the active branch that has no result yet. */
 	openTool: string | undefined
+	/** The name of the last tool call on the active branch, whether or not a result answered it. */
+	lastStep: string | undefined
 }
 
 const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, stalled: 2, idle: 3, advancing: 4 }
@@ -385,6 +409,7 @@ function stateOf(
 		defect: ask?.defect,
 		defectQuestion: ask?.defect === undefined ? undefined : ask.questionText,
 		openTool: parsed.openTool,
+		lastStep: parsed.lastStep,
 		questionTool: ask?.tool,
 	}
 	return state
@@ -395,6 +420,37 @@ function sortSessions(sessions: SessionState[]): SessionState[] {
 		(left, right) =>
 			RANK[left.phase] - RANK[right.phase] || right.idleMs - left.idleMs || left.file.localeCompare(right.file),
 	)
+}
+
+/**
+ * The prompt the given session file leaves open, or the reason the file cannot be read. This is the same parse the
+ * report runs — a session's own file is read by the session that announces its prompt — so the alternatives it
+ * returns are the ones the prompt is showing.
+ */
+export function readOpenSessionPrompt(file: string | undefined): { prompt?: OpenSessionPrompt; cause?: string } {
+	if (file === undefined || file.length === 0) return { cause: "sin archivo de sesión" }
+	let parsed: ParsedSession
+	try {
+		parsed = parseSessionFile(file)
+	} catch (error) {
+		return { cause: causeOf(error) }
+	}
+	return {
+		prompt: {
+			sessionId: parsed.sessionId,
+			persona: parsed.personaId,
+			openTool: parsed.openTool,
+			openAsk:
+				parsed.openAsk === undefined
+					? undefined
+					: {
+							tool: parsed.openAsk.tool,
+							items: parsed.openAsk.items,
+							defect: parsed.openAsk.defect,
+							questionText: parsed.openAsk.questionText,
+						},
+		},
+	}
 }
 
 /** The scope a failure is attributed to: the folder, or `folder/file`. */
@@ -444,6 +500,7 @@ function parseSessionFile(file: string): ParsedSession {
 		firstUserText: undefined,
 		openAsk: undefined,
 		openTool: undefined,
+		lastStep: undefined,
 	}
 	const results = new Set<string>()
 	for (const entry of entries) {
@@ -490,7 +547,10 @@ function parseSessionFile(file: string): ParsedSession {
 			if (part === null || typeof part !== "object" || part.type !== "toolCall") continue
 			const callId = typeof part.id === "string" ? part.id : undefined
 			const tool = typeof part.name === "string" ? part.name : undefined
-			if (callId === undefined || tool === undefined || results.has(callId)) continue
+			if (callId === undefined || tool === undefined) continue
+			// The last call of the branch is the last observed step, answered or not.
+			parsed.lastStep = tool
+			if (results.has(callId)) continue
 			calls.push({ entryId: id ?? "", callId, tool, args: part.arguments })
 		}
 	}
@@ -534,13 +594,22 @@ function askOf(call: { callId: string; tool: string; args: unknown }): ParsedSes
 	}
 }
 
-/** The labelled alternatives of a question; anything without a usable label is not an alternative. */
+/**
+ * The labelled alternatives of a question, each with the description the ask recorded; anything without a usable
+ * label is not an alternative. The description is kept whole (first line) and never truncated: it is what the
+ * high-risk gate reads, and an ellipsis could hide the very term that makes an alternative the human's decision.
+ */
 function optionsOf(value: unknown): SessionChoice[] {
 	if (!Array.isArray(value)) return []
 	const options: SessionChoice[] = []
 	for (const option of value) {
-		const label = textOf((option as Record<string, unknown>)?.label)
-		if (label !== undefined) options.push({ label: cap(label) })
+		const record = option as Record<string, unknown> | null
+		const label = textOf(record?.label)
+		if (label === undefined) continue
+		const choice: SessionChoice = { label: cap(label) }
+		const description = textOf(record?.description)
+		if (description !== undefined) choice.description = description
+		options.push(choice)
 	}
 	return options
 }

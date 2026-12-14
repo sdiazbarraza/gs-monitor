@@ -1,6 +1,6 @@
 # gs-monitor
 
-Pi package with four independent monitors, one prompt auto-answer extension and a kitty tab launcher for Gentle Shell. `/gs-monitor on` turns on all four monitors at once; each one also has its own command, and every monitor refreshes in the background so the session keeps answering while it polls.
+Pi package with four independent monitors, one prompt auto-answer extension and a kitty tab launcher for Gentle Shell. `session-monitor` delivers each delegated session's progress report to its orchestrator, announces every blocking prompt the same way and applies the orchestrator's reply with keys. `/gs-monitor on` turns on all four monitors at once; each one also has its own command, and every monitor refreshes in the background so the session keeps answering while it polls.
 
 | Command | What it does |
 |---|---|
@@ -11,7 +11,7 @@ Each monitor also keeps its own command, and both entry points drive the same mo
 
 | Monitor command | What it shows |
 |---|---|
-| `/session-monitor on` | How many Pi sessions had activity during the last refresh interval, and the identity of each one: project and last-activity time |
+| `/session-monitor on` | Delivers each delegated session's progress report to its orchestrator — current task, last observed step and whether it waits for a decision, once per state change — and applies the orchestrator's reply to a blocking prompt through the terminal's keyboard transport. On screen only this session's pending-prompt mark and the `no disponible` lines |
 | `/pr-monitor on` | The open pull requests of the Git repository of the current directory: number, title and check state |
 | `/subagent-watch on` | Which subagent tasks are still `running` without an observable change past the stall threshold, where each one stopped, and the exact `subagent_send_message` / `subagent_cancel` call the orchestrator has to run |
 | `/session-state on` | The state of every persona session of the store — its persona, project, worktree, recorded task, minutes without activity, phase — and, for a session waiting on a question, the question with its alternatives (or the defect that makes it unanswerable) |
@@ -61,33 +61,83 @@ With a valid persona it runs `kitten @ launch --type=tab gentle-shell`, waits (b
 
 The launch command is `bin/gs-tab` in this package; link or install it on `PATH` to call it from anywhere.
 
-## What `session-monitor` shows
+## What `session-monitor` does
 
-The footer status line carries the count, and the widget above the editor lists each session:
+`session-monitor` is the watch the orchestrator runs. It paints almost nothing and delivers the report instead:
+
+| Where | What appears |
+|---|---|
+| The footer status line | Only this session's pending-prompt mark — `session-monitor · prompt pendiente: custom · ¿Cómo publico? · alternativas: 1 Hacer push a main · 2 Abrir PR` — and the one-line `no disponible` degradations |
+| The widget above the editor | Only those same degradation lines; with nothing pending and no failure, nothing at all (the lines are cleared) |
+| The orchestrator's conversation | One progress report per delegated session per state change, and one announcement per pending prompt |
+
+The raw list this monitor used to paint inside every session — the `<project> · <hh:mm>` session lines and the `kitty · <tab> · activa|inactiva` tab lines — is gone (S21): the report is addressed to the orchestrator, which translates it for the human, so painting the same list in the session under watch only duplicated a report nobody acted on. With nothing to say the monitor paints nothing, so an idle cycle and `off` look the same on screen.
+
+### The progress report delivered to the orchestrator
+
+Every refresh cycle (30 s by default) the monitor reads the whole session store, keeps only the persona sessions (S14) and publishes, for each of them a session delegated, one record with the fields the report has always carried plus the two S22 asks for:
 
 ```text
-session-monitor · 2 sesiones con actividad
-koru · 15:09
-dona · 15:04
+session-monitor · avance de ada · home-dona-Proyectos-alfa · tarea «arreglar el login» · último paso: edit · espera decisión: no · avanzando · 3 min sin avance · cwd /home/dona/Proyectos/alfa · sesión 01a27171-0000-7000-8000-0000000000bb
 ```
 
-- **Count** — sessions whose last activity falls inside the last refresh interval (30 s by default). The window follows the interval, so the monitor answers exactly "which sessions were active during the last interval".
-- **Project** — the `cwd` recorded in the session header, shown as its basename. A session whose header cannot be parsed is labelled with the dashes-stripped name of the folder it lives in (`home-dona-Proyectos-koru`), which cannot be decoded back into a path unambiguously.
-- **Last activity** — the local wall clock (`HH:MM`) of the session file modification time, most recent first.
-- **Empty** — with no activity in the window the line reads `session-monitor · sin actividad en el último intervalo`.
-- **kitty tabs** — when the session runs under kitty with remote control configured, the widget also gets one line per kitty tab, in the same `prefix · detail` shape: its title and whether it is the active tab.
+- **The task** — the published `objective` (then `work.area: work.topic`, the current alias, the session name, the first user message), the same precedence the session report uses.
+- **The last observed step** — the tool call the session file records last: the open call while it is inside one, else the last answered call, else the `lastStep` of the subagent task record.
+- **Waits for a decision** — the session is blocked on a question with alternatives (`pendiente`) or on one that cannot be answered (`defecto`).
+- **Persona, project, phase, minutes, cwd/worktree** — every figure computed here, from the store, never by hand (S22).
+- **Once per state change** — the record is rewritten only when the signature of that state changes (persona, project, task, last step, phase and the decision flag), so one change is one report. The minutes without progress and the file clock are deliberately outside the signature: they move on their own and would make every cycle a delivery.
+
+**Who the orchestrator is** comes from the package's own store, not from a guess: the subagent task record of a child session carries its `parentSessionId` next to the child's `sessionPath` (`lib/agents-protocol.ts:158,170`, read from `<agent home>/gentle-agents/tasks/*.json` per `lib/agents-history.ts:22-24`). A session nobody delegated has no orchestrator — the human is — so nothing is delivered for it, and only its own mark is ever painted.
+
+**How it reaches the orchestrator.** `ExtensionAPI` has no cross-session send (`dist/core/extensions/types.d.ts:1237-1466`): the one message injection is `sendMessage` into the session that owns the extension (line 1312), and `orchestrator_send_message` (`extensions/gentle-agents.ts:3367`) is a model-facing tool behind a human consent prompt (`:3433`). So the package uses the same pattern Gentle Shell uses for its own inter-session notifications: every monitor publishes records into a shared store (`<sessions root>/.gs-monitor/progress/`, `GS_MONITOR_PROGRESS_DIR`), and the monitor running inside the orchestrator session delivers the records addressed to it with `pi.sendMessage` (custom type `gs-monitor.progress`, `display: true`, no turn forced). Each state change is delivered once per activation. The pending-prompt announcement (S15) travels the same way (`gs-monitor.prompt`), so the orchestrator receives the prompt with its type, its title and its alternatives, or the one line that says the decision is the human's alone.
+
+### Blocking prompts: announced once, answered by key
+
+Pi emits `ui_prompt_start` / `ui_prompt_end` around every blocking prompt (`ctx.ui.select`, `confirm`, `input`, `editor` and `custom`; `docs/extensions.md`, `UIPromptStartEvent` in `dist/core/extensions/types.d.ts:832-844`), and the event carries only `kind` and `title`. The session that is waiting announces the prompt once:
+
+- **The alternatives** come from the ask call the session file already recorded, each with the `description` the ask tool requires with its short label — the description is where an option's risk is usually named, so it travels with the alternative and the high-risk gate reads it (S17): Pi appends the assistant message on `message_end`, before the tool runs (`dist/core/agent-session.js:843`, an immediate `appendFileSync` at `dist/core/session-manager.js:842`), so the options of `ask_user_choice` / `ask_user_question` are readable while the prompt blocks. A `confirm` offers `Yes` / `No`; a prompt that recorded nothing is announced as `sin alternativas legibles` and is never answered.
+- **The announcement** is one record, `<sessions root>/.gs-monitor/prompts/<session id>.json` (or `GS_MONITOR_PROMPTS_DIR`), written once when the prompt starts and removed when it ends. It is the reachable cross-session channel: `orchestrator_send_message` (`extensions/gentle-agents.ts:3367`) is a model-facing tool, and `ExtensionAPI` gives an extension no way to call another tool (`executeTool` exists only on a tool's own context, `dist/core/extensions/types.d.ts:295-306`). Every session running the monitor — the orchestrator's among them — reads those records, and the orchestrator's own monitor delivers the ones addressed to it, so the announcement reaches the orchestrator while it stays pending:
 
 ```text
-session-monitor · 2 sesiones con actividad
-koru · 15:09
-dona · 15:04
-kitty · gentle-shell · activa
-kitty · logs · inactiva
+session-monitor · prompt de 01a27171-0000-7000-8000-0000000000aa (custom): ¿Cómo publico? · alternativas: 1 Hacer push a main · 2 Abrir PR · 3 Cancelar
 ```
 
-A kitty that is configured but does not answer adds one line carrying the cause (`kitty · no disponible: …`) and leaves the session lines untouched. Outside a controllable kitty the widget keeps only the session lines.
+- **The delivery** — the announcement is addressed to that session's orchestrator and reaches it as a custom message (`gs-monitor.prompt`), once per prompt: the same channel the progress report uses.
+- **The mark** — while its own prompt is pending, the session's status line carries it, and the mark disappears when the prompt ends:
 
-The session store is read-only: the monitor lists `*.jsonl` files one level under the sessions root, stats them, and reads the first 8 KiB of a recently touched file only to find the header `cwd`. It never writes, moves or deletes a session. The kitty read is `kitten @ ls --output-format json`, one command per refresh.
+```text
+session-monitor · prompt pendiente: custom · ¿Cómo publico? · alternativas: 1 Hacer push a main · 2 Abrir PR · 3 Cancelar
+```
+
+The whole prompt watch — the announcement, the mark and the keys — belongs to the activation: with `/session-monitor off` (or before `on`) nothing is announced and no key is pressed.
+
+The orchestrator replies through the inbound cross-session channel (a `custom`/`gentle-agents.orchestrator-message` message, `extensions/gentle-agents.ts:1102`). The waiting session reads `details.gentleAgents.message` and applies it:
+
+| Reply | What happens |
+|---|---|
+| Names an alternative by number (`2`, `opción 2`, `option 2`, `#2`), by number and label (`2 Abrir PR`), or by label (`Abrir PR`, `aplicá abrir pr`) | The highlight moves to that alternative with `Down` and `Enter` is pressed, through kitty, herdr or tmux — in that order |
+| Numbers one alternative but names a different one (`1 Abrir PR`) | Ambiguous, so no key is sent and the reply is reported as not applicable |
+| Names no offered alternative | No key is sent; the reply is reported as `respuesta no aplicable` with the alternatives that were offered |
+| Names an alternative that touches one of the six harness items | No key is sent; the alternatives are presented as they arrived and the human decides |
+| Answers an RDD review-consent prompt (`gentle-ai.review-integration.consent/*`, or the consent UI of an open `gentle_review` call) | Never announced as decidable and never answered: one line says it is an exclusive human decision |
+
+The high-risk gate is the harness list of S11: irreversible data, security, contracts others consume, concurrency, delivery or environment, and the absence of a test that would catch the regression. It is a **safety net, not a proof**: it judges the wording of an alternative, and no wording can prove what an option really does. Two independent term classes are scanned, both over the label **and** the description the ask tool recorded — `ask_user_choice` requires a description per option, so a short label like `Aplicar` is judged by its description (`borra la tabla users`, `vacía la tabla users`, `trunca la tabla de eventos`, `limpia la tabla users`, `wipe the users table`, `sobrescribe el archivo de configuración`):
+
+| Class | What it matches | Item it implies |
+|---|---|---|
+| Destructive or irreversible verbs | destroy, replace, revoke, ship or install: `delete`, `remove`, `drop`, `truncate`, `purge`, `overwrite`, `wipe`, `erase`, `reset`, `restore`, `revert`, `force`, `migrate`, `deploy`, `publish`, `install`, `push`, `rotate`, `revoke`, `chmod`, `sudo`, `encrypt`, `decrypt`, `sanitize` and their Spanish forms (`vaciar`, `vacía`, `truncar`, `limpiar`, `borrar`, `eliminar`, `sobrescribir`, `purgar`, `migrar`, `desplegar`, `publicar`, `instalar`, `rotar`, `revocar`, `resetear`, `restaurar`, `revertir`, `destruir`, `forzar`) | 1 for data, 2 for credentials, 5 for anything shipped or installed |
+| Persisted or consumed surfaces | the thing an action acts on: `tabla`, `base de datos`, `datos`, `filas`, `registros`, `archivo`, `usuarios`, `credenciales`, `permisos`, `secretos`, `esquema`, `contrato`, `rama`, `despliegue`, `producción`, `dependencias` (and their English forms) | 1 for data, 2 for credentials and permissions, 3 for published contracts and branches, 5 for deployments, releases and dependencies |
+| Concurrency and the missing test | `lock`, `race`, `concurrency`, `deadlock`, … and `no test`, `without test`, `untested`, `sin prueba`, … | 4 and 6 |
+
+The gate **fails closed**: a hit in either class refuses the answer and hands the alternatives to the human exactly as they arrived, so a benign sentence that happens to name a file (`abre el archivo`) is refused too — never the other way round. What it cannot do is catch an option whose real effect is destructive but whose wording carries none of those terms; classifying an option's effect is not decidable from the store and stays the orchestrator's S11 duty. Do not read a pass through this gate as a proof that the answer is safe.
+
+`HIGH_RISK_ITEMS`, `DESTRUCTIVE_VERBS`, `PERSISTED_SURFACES` and the remaining item terms live in `extensions/lib/prompt-watch.ts`, so each machine can extend them; a refusal always repeats every alternative with the description that came with it:
+
+```text
+session-monitor · respuesta no aplicada: la alternativa «Deploy to production» toca el riesgo alto 5 (entrega o entorno); alternativas: 1 Deploy to production · 2 Keep local — presentalas al humano tal como llegaron y esperá su respuesta; no se envía ninguna tecla
+```
+
+The keyboard transport is the one `prompt-autoanswer` uses, with the same precedence and the same 5 s timeout per command: kitty (`kitten @ get-text` / `kitten @ send-key`, only after `kitten @ ls` answers), then herdr (`HERDR_PANE_ID`), then tmux (`TMUX_PANE`). The screen is read before every key, Enter is pressed only when a line starts with the prompt's arrow and carries the label, and `Down` is pressed at most three times. A label that is not on the screen means the prompt is not the one that was announced, so nothing is pressed.
 
 ## What `pr-monitor` shows
 
@@ -286,7 +336,11 @@ session-state · no disponible: ENOENT: no such file or directory, scandir '/hom
 session-state · no disponible: --home-dona-Proyectos-x--: EACCES: permission denied, scandir '…'
 session-state · no disponible: --home-dona-Proyectos-x--/bad.jsonl: sin cabecera de sesión
 kitty · no disponible: Failed to connect to unix:/tmp/kitty-dona (no such file)
+session-monitor · no disponible: sin KITTY_LISTEN_ON ni KITTY_WINDOW_ID, sin HERDR_PANE_ID ni TMUX_PANE
+session-monitor · no disponible: no se pudo leer el prompt de kitty: no such window id:8
 ```
+
+`session-monitor` paints nothing else: the raw session list and the kitty tab lines are gone, and a cycle with nothing to report clears its lines. A prompt that cannot be announced or answered, an unreadable session or task store and an unwritable record directory each cost one `no disponible` line and never stop the monitor: an unreadable session file, an unwritable record directory, a reply with no available transport and an unreadable prompt screen each become that one line with the cause, the timer keeps running, and the session is never broken.
 
 `/gs-monitor on` never lets one monitor's failure stop the others: a monitor that cannot start gets its own `no disponible` line with the cause and the rest are turned on.
 
@@ -304,6 +358,8 @@ Nothing here throws into the conversation. `subagent-watch` degrades the same wa
 | `GS_MONITOR_SUBAGENT_TASKS_DIR` | `~/.gentle-shell/agent/gentle-agents/tasks` | Task store to watch instead of the default one |
 | `GS_MONITOR_SESSION_STATE_INTERVAL_MS` | `30000` | Refresh interval of `session-state` |
 | `GS_MONITOR_SESSION_STATE_STALL_MS` | `300000` (5 min) | How long a session may stay unchanged before `session-state` reports it as `en idle` instead of `avanzando` |
+| `GS_MONITOR_PROMPTS_DIR` | `<sessions root>/.gs-monitor/prompts` | Where the pending-prompt announcements are written and read |
+| `GS_MONITOR_PROGRESS_DIR` | `<sessions root>/.gs-monitor/progress` | Where the progress reports of the delegated sessions are written and read |
 
 A value that is not a positive number is ignored and the default applies.
 
@@ -312,6 +368,8 @@ A value that is not a positive number is ignored and the default applies.
 The sessions root is, in order of precedence: `GS_MONITOR_SESSIONS_DIR`, the parent of the directory `ctx.sessionManager.getSessionDir()` reports (the current project's folder under the store), and finally `~/.gentle-shell/agent/sessions`.
 
 `session-state` reads the same sessions root as `session-monitor` (`GS_MONITOR_SESSIONS_DIR`, else `~/.gentle-shell/agent/sessions`) but always the whole store: it never narrows itself to the current project's folder or worktree.
+
+The prompt announcements live in `GS_MONITOR_PROMPTS_DIR` when set, else in `.gs-monitor/prompts` inside the sessions root the monitor already watches, and the progress reports in `GS_MONITOR_PROGRESS_DIR`, else `.gs-monitor/progress` beside them. That directory is invisible to both store scans (they only look at `*.jsonl` files), so the session store itself stays read-only, and a record is withdrawn when its prompt ends or its session shuts down; a record left behind by a killed process is ignored after 30 minutes.
 
 The subagent task store is `GS_MONITOR_SUBAGENT_TASKS_DIR` when set, else `$HOME/.gentle-shell/agent/gentle-agents/tasks`. Raising `GS_MONITOR_SUBAGENT_STALL_MS` also raises the wait the report names before `subagent_cancel`, because both are the same threshold.
 
@@ -324,7 +382,7 @@ The subagent task store is `GS_MONITOR_SUBAGENT_TASKS_DIR` when set, else `$HOME
 - Gentle Shell, for `session-state`, writing its session store under `~/.gentle-shell/agent/sessions`, with the question tools `ask_user_choice` / `ask_user_question`. It only reads the store; the unchanged files are asserted by the tests.
 - The `pi-session-personas-gs` package for `session-state`: it appends the `pi-session-personas-gs.persona` entry that selects which sessions are reported, and sets the persona name as the session name.
 - kitty for the tab launcher and the kitty transport: `allow_remote_control yes` and `listen_on unix:/tmp/kitty-{USER}` in `kitty.conf`, plus `kitten` on `PATH`.
-- A fallback terminal multiplexer for `prompt-autoanswer` when kitty is not available: `herdr` (`HERDR_PANE_ID`) or `tmux` (`TMUX_PANE`). Without any transport it only notifies a warning and presses nothing.
+- A fallback terminal multiplexer for `prompt-autoanswer` and for answering a prompt from `session-monitor` when kitty is not available: `herdr` (`HERDR_PANE_ID`) or `tmux` (`TMUX_PANE`). Without any transport both only notify a warning and press nothing.
 
 ## Install
 
@@ -355,7 +413,7 @@ pi -e ./extensions/gs-monitor.ts
 node --test tests/
 ```
 
-Node runs the TypeScript tests directly (type stripping), with no install step. The suite covers the command grammar (`on`, `off`, no argument, an unknown argument, the usage text), the interval and sessions-root overrides, the sessions scan (window, count, header `cwd`, fallback label, non-JSONL files, unreadable directory), the pull-request formatting (every check state, failure over pending, unknown states, singular and empty lists, unparseable `gh` output), the exact `git` / `gh` commands, both monitors end to end through a stub `pi` object with injected timers (first refresh on activation, periodic refresh, `off` clearing timer and status, usage printing without a state change, degradation keeping the monitor active, and `session_shutdown` leaving no live timer), the kitty tab lines through a stub `pi.exec` (every tab with its title and active flag, every OS window, an empty list, a failing or missing `kitten`, unparseable output and a timeout), `prompt-autoanswer` through a stub `pi.exec` (the kitty transport and its probe, precedence over herdr and tmux, the session-scoped option, safe and refused destinations, the 15-line window, the last tool target, missing `→ Yes`, unused prompts, child sessions and every degradation path), `subagent-watch` (the store reader against a temporary task store: the `{ task, thread }` shape, `.tmp` files ignored, the three phases, mtime as activity, only `running` watched, the configurable threshold, ordering, partial evidence, a missing directory and an invalid record, and that the store is byte-for-byte unchanged), `subagent-watch` end to end through a stub `pi` object (activation, periodic refresh picking up a crossing, `off`, usage, degradation and recovery, `session_shutdown`, and that the only API it uses is `registerCommand` plus `session_shutdown` — it has no way to steer or cancel a subagent and does not try), `session-state` (the store reader against temporary session stores: two project folders at once, two worktrees of one repository told apart, the recorded task precedence, the five phases, a pending choice and a pending questionnaire with their alternatives, a question without alternatives reported as a defect, an answered and an abandoned ask not reported as pending, an unreadable folder next to readable ones, an invalid and a headerless file, the configurable threshold, the reused reader seeing an appended entry, and the store byte-for-byte unchanged), `session-state` and the persona filter (one persona session and one non-persona session in the same project — only the persona one, and its pending question not counted; two personas; a persona entry on a branch the session navigated away from, and one cleared with `{ id: null }`, both excluded; zero persona sessions reporting exactly one neutral line, from a populated store and from an empty one; an unreadable project folder next to a readable persona one), `session-state` end to end through a stub `pi` object (every project of the store at once regardless of the current project folder, the interval and threshold overrides, a question appearing after activation, `off`, usage, degradation and recovery, `session_shutdown`, and a store without persona sessions rendering one neutral status line and no widget), `/gs-monitor` end to end through the same kind of stub (one command that keeps every alias, `on` starting exactly four monitors with four timers and four lines, `on` twice keeping four timers, `off` clearing every line and cancelling every timer, `off` with nothing running, a monitor that fails to start degrading alone while the other three still start, the usage for any other argument, the aliases sharing the very same monitor, a monitor still starting alone without the aggregator, and `session_shutdown` stopping everything), and the `gs-tab` launcher's argument and command building (no argument, an unknown persona, a new tab running `gentle-shell`, the persona text, `Enter`, the listing and cleanup commands, and the missing remote control). No test opens a real terminal or a real kitty window.
+Node runs the TypeScript tests directly (type stripping), with no install step. The suite covers the command grammar (`on`, `off`, no argument, an unknown argument, the usage text), the interval and sessions-root overrides, the sessions scan (window, count, header `cwd`, fallback label, non-JSONL files, unreadable directory), the pull-request formatting (every check state, failure over pending, unknown states, singular and empty lists, unparseable `gh` output), the exact `git` / `gh` commands, both monitors end to end through a stub `pi` object with injected timers (first refresh on activation, periodic refresh, `off` clearing timer and status, usage printing without a state change, degradation keeping the monitor active, and `session_shutdown` leaving no live timer), the kitty tab lines through a stub `pi.exec` (every tab with its title and active flag, every OS window, an empty list, a failing or missing `kitten`, unparseable output and a timeout), `prompt-autoanswer` through a stub `pi.exec` (the kitty transport and its probe, precedence over herdr and tmux, the session-scoped option, safe and refused destinations, the 15-line window, the last tool target, missing `→ Yes`, unused prompts, child sessions and every degradation path), `subagent-watch` (the store reader against a temporary task store: the `{ task, thread }` shape, `.tmp` files ignored, the three phases, mtime as activity, only `running` watched, the configurable threshold, ordering, partial evidence, a missing directory and an invalid record, and that the store is byte-for-byte unchanged), `subagent-watch` end to end through a stub `pi` object (activation, periodic refresh picking up a crossing, `off`, usage, degradation and recovery, `session_shutdown`, and that the only API it uses is `registerCommand` plus `session_shutdown` — it has no way to steer or cancel a subagent and does not try), `session-state` (the store reader against temporary session stores: two project folders at once, two worktrees of one repository told apart, the recorded task precedence, the five phases, a pending choice and a pending questionnaire with their alternatives, a question without alternatives reported as a defect, an answered and an abandoned ask not reported as pending, an unreadable folder next to readable ones, an invalid and a headerless file, the configurable threshold, the reused reader seeing an appended entry, and the store byte-for-byte unchanged), `session-state` and the persona filter (one persona session and one non-persona session in the same project — only the persona one, and its pending question not counted; two personas; a persona entry on a branch the session navigated away from, and one cleared with `{ id: null }`, both excluded; zero persona sessions reporting exactly one neutral line, from a populated store and from an empty one; an unreadable project folder next to a readable persona one), `session-state` end to end through a stub `pi` object (every project of the store at once regardless of the current project folder, the interval and threshold overrides, a question appearing after activation, `off`, usage, degradation and recovery, `session_shutdown`, and a store without persona sessions rendering one neutral status line and no widget), `/gs-monitor` end to end through the same kind of stub (one command that keeps every alias, `on` starting exactly four monitors with four timers and the three painted lines — `session-monitor` paints nothing until a prompt is pending or a read fails — `on` twice keeping four timers, `off` clearing every line and cancelling every timer, `off` with nothing running, a monitor that fails to start degrading alone while the other three still start, the usage for any other argument, the aliases sharing the very same monitor, a monitor still starting alone without the aggregator, and `session_shutdown` stopping everything), the delivered report of `session-monitor` (the painted output never carries a `<project> · <hh:mm>` line nor a `kitty · …` line while the mark and the degradation line still render; a delegated session's state change produces exactly one report with the task, the last step and the decision flag, and an unchanged cycle produces none; the persona/project/minutes/worktree fields; the fallback of the last step to the task record; a broken task record degrading to one line; a delegation naming the orchestrator and a session without one receiving nothing; a prompt announcement delivered once to the orchestrator and a delivery that never forces a turn), the blocking-prompt watch of `session-monitor` with simulated prompt events and a simulated `pi.exec` (one announcement per prompt with its kind, title and alternatives, the status mark appearing and disappearing with `ui_prompt_end`, another session receiving the announcement as a delivered message, a reply applied by number and by label with the exact keys, no key for an unmatched reply, kitty before tmux, the high-risk gate, the RDD consent reported as a human decision, no transport, an unreadable prompt and an unwritable record store each degrading to one line, and unrelated messages ignored), and the `gs-tab` launcher's argument and command building (no argument, an unknown persona, a new tab running `gentle-shell`, the persona text, `Enter`, the listing and cleanup commands, and the missing remote control). No test opens a real terminal or a real kitty window, and the prompt tests use no real prompt: the events are simulated and every key goes through a fake `exec`.
 
 ## Layout
 
@@ -365,7 +423,7 @@ gs-monitor/
 │   └── gs-tab                    launcher: new kitty tab, gentle-shell, then the persona command
 ├── package.json                  declares the extensions in pi.extensions
 ├── extensions/
-│   ├── session-monitor.ts        /session-monitor, session-store and kitty-tab reader wiring
+│   ├── session-monitor.ts        /session-monitor, progress delivery and prompt wiring
 │   ├── pr-monitor.ts             /pr-monitor, gh reader wiring
 │   ├── prompt-autoanswer.ts      answers the cross-session and outside-worktree prompts
 │   ├── subagent-watch.ts         /subagent-watch, task-store reader and orchestrator report wiring
@@ -375,8 +433,11 @@ gs-monitor/
 │       ├── command.ts            on/off/usage grammar
 │       ├── env.ts                environment overrides
 │       ├── exec.ts               bounded command runner (git, gh, kitten)
-│       ├── kitty.ts              kitten @ ls reader and kitty tab lines
+│       ├── kitty.ts              kitten @ ls reader and kitty tab lines (kept as a library; no monitor paints them)
 │       ├── monitor.ts            shared periodic refresh, render and degradation
+│       ├── prompt-keys.ts        kitty/herdr/tmux keyboard transport for a pending prompt
+│       ├── prompt-watch.ts       pending-prompt records, reply matching and the high-risk gate
+│       ├── session-progress.ts   progress records, the orchestrator addressed and the delivered report
 │       ├── registry.ts           the named start/stop pair of every monitor
 │       ├── prs.ts                gh pr list reader and check-state formatting
 │       ├── sessions.ts           session-store scan and formatting
@@ -390,6 +451,8 @@ gs-monitor/
 │   ├── prs.test.ts
 │   ├── prompt-autoanswer.test.ts
 │   ├── session-monitor-kitty.test.ts
+│   ├── session-monitor-progress.test.ts
+│   ├── session-monitor-prompt.test.ts
 │   ├── sessions.test.ts
 │   ├── session-state-extension.test.ts
 │   ├── session-state.test.ts

@@ -241,61 +241,7 @@ test("kitten timeout degrades to one no disponible line", async () => {
 	assert.match(lines[0] ?? "", /^kitty · no disponible: .*no respondió/)
 })
 
-test("/session-monitor on appends the kitty tab lines to the same status and widget", async () => {
-	const store = makeStore()
-	try {
-		store.write("--home-dona-Proyectos-koru--", "a.jsonl", KORU_CWD, NOW - 5_000)
-		const ui = makeUI()
-		const timers = makeTimers()
-		const pi = makePi()
-		sessionMonitor(pi.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: store.root, KITTY_LISTEN_ON: SOCKET },
-			exec: kittyExec({}),
-			timers: timers.timers,
-			now: () => NOW,
-		})
-
-		await pi.run("session-monitor", "on", makeContext(ui, store.root))
-
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 1 sesión con actividad")
-		assert.deepEqual(ui.lastWidget("session-monitor"), [
-			"koru · 15:00",
-			"kitty · gentle-shell · activa",
-			"kitty · logs · inactiva",
-		])
-		assert.equal(timers.live().length, 1)
-	} finally {
-		rmSync(store.root, { recursive: true, force: true })
-	}
-})
-
-test("a configured kitty that does not answer keeps the monitor active and reports the cause", async () => {
-	const store = makeStore()
-	try {
-		store.write("--home-dona-Proyectos-koru--", "a.jsonl", KORU_CWD, NOW - 5_000)
-		const ui = makeUI()
-		const timers = makeTimers()
-		const pi = makePi()
-		sessionMonitor(pi.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: store.root, KITTY_LISTEN_ON: SOCKET },
-			exec: kittyExec({ status: 1, stderr: "Failed to connect to unix:/tmp/kitty-test" }),
-			timers: timers.timers,
-			now: () => NOW,
-		})
-
-		await pi.run("session-monitor", "on", makeContext(ui, store.root))
-
-		assert.equal(ui.lastStatus("session-monitor"), "session-monitor · 1 sesión con actividad")
-		const widget = ui.lastWidget("session-monitor") ?? []
-		assert.equal(widget[0], "koru · 15:00")
-		assert.equal(widget[1], "kitty · no disponible: Failed to connect to unix:/tmp/kitty-test")
-		assert.equal(timers.live().length, 1)
-	} finally {
-		rmSync(store.root, { recursive: true, force: true })
-	}
-})
-
-test("outside a controllable kitty the widget keeps only the session lines", async () => {
+test("/session-monitor on paints neither the kitty tab lines nor the session lines (S21)", async () => {
 	const store = makeStore()
 	try {
 		store.write("--home-dona-Proyectos-koru--", "a.jsonl", KORU_CWD, NOW - 5_000)
@@ -304,7 +250,7 @@ test("outside a controllable kitty the widget keeps only the session lines", asy
 		const pi = makePi()
 		const calls: ExecCall[] = []
 		sessionMonitor(pi.api as never, {
-			env: { GS_MONITOR_SESSIONS_DIR: store.root },
+			env: { GS_MONITOR_SESSIONS_DIR: store.root, GS_MONITOR_SUBAGENT_TASKS_DIR: join(store.root, "tasks"), KITTY_LISTEN_ON: SOCKET },
 			exec: kittyExec({ calls }),
 			timers: timers.timers,
 			now: () => NOW,
@@ -312,7 +258,66 @@ test("outside a controllable kitty the widget keeps only the session lines", asy
 
 		await pi.run("session-monitor", "on", makeContext(ui, store.root))
 
-		assert.deepEqual(ui.lastWidget("session-monitor"), ["koru · 15:00"])
+		// The human rejected exactly this output: no `kitty · …` tab line and no `<project> · <hh:mm>` session line.
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
+		assert.equal(ui.lastWidget("session-monitor"), undefined)
+		assert.equal(
+			[...ui.statuses, ...ui.widgets.flatMap((entry) => (entry.lines ?? []).map((line) => ({ key: entry.key, text: line })))]
+				.filter((entry) => entry.key === "session-monitor" && typeof entry.text === "string")
+				.length,
+			0,
+		)
+		// The kitty tabs are not even read any more: the monitor has nothing to paint them on.
+		assert.deepEqual(calls, [])
+		assert.equal(timers.live().length, 1)
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
+})
+
+test("a configured kitty that does not answer keeps the monitor active and silent", async () => {
+	const store = makeStore()
+	try {
+		store.write("--home-dona-Proyectos-koru--", "a.jsonl", KORU_CWD, NOW - 5_000)
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		sessionMonitor(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.root, GS_MONITOR_SUBAGENT_TASKS_DIR: join(store.root, "tasks"), KITTY_LISTEN_ON: SOCKET },
+			exec: kittyExec({ status: 1, stderr: "Failed to connect to unix:/tmp/kitty-test" }),
+			timers: timers.timers,
+			now: () => NOW,
+		})
+
+		await pi.run("session-monitor", "on", makeContext(ui, store.root))
+
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
+		assert.equal(ui.lastWidget("session-monitor"), undefined)
+		assert.equal(timers.live().length, 1)
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
+})
+
+test("outside a controllable kitty the monitor still paints nothing of its own", async () => {
+	const store = makeStore()
+	try {
+		store.write("--home-dona-Proyectos-koru--", "a.jsonl", KORU_CWD, NOW - 5_000)
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		const calls: ExecCall[] = []
+		sessionMonitor(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.root, GS_MONITOR_SUBAGENT_TASKS_DIR: join(store.root, "tasks") },
+			exec: kittyExec({ calls }),
+			timers: timers.timers,
+			now: () => NOW,
+		})
+
+		await pi.run("session-monitor", "on", makeContext(ui, store.root))
+
+		assert.equal(ui.lastStatus("session-monitor"), undefined)
+		assert.equal(ui.lastWidget("session-monitor"), undefined)
 		assert.deepEqual(calls, [])
 	} finally {
 		rmSync(store.root, { recursive: true, force: true })

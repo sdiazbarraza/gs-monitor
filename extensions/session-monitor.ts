@@ -1,38 +1,105 @@
 /**
  * Session Monitor extension
  *
- * `/session-monitor on` shows how many Pi sessions had activity during the last refresh interval and
- * the identity of each one (project and last-activity time), refreshed every 30 s in the footer status
- * line and as a widget above the editor. `/session-monitor off` stops the timer and clears both lines.
+ * `/session-monitor on` watches the Pi session store of this machine and reports, to the orchestrator of each
+ * delegated session, how that session is advancing. `/session-monitor off` stops the timer and clears what it painted.
  *
- * The monitor reads the Pi session store without writing to it, and every failure (an unreadable
- * sessions directory, a session file that cannot be read) degrades to a single "no disponible" line
- * carrying the cause, with the monitor left active. When the session runs under kitty with remote
- * control configured, the widget also carries one line per kitty tab (its title and whether it is the
- * active tab); a kitty that is configured but does not answer degrades to its own "no disponible" line.
- * Activation is per session: the extension holds no state on disk, so every new session starts with the
- * monitor off.
+ * ## What it paints, and what it stopped painting (S21)
+ *
+ * The screen of the session that runs the monitor carries exactly two things:
+ *
+ * 1. the mark of *this* session's pending blocking prompt (`session-monitor · prompt pendiente: …`, S15), and
+ * 2. the one-line `no disponible` degradations of every read that failed (S19, S7).
+ *
+ * Nothing else. The raw report this monitor used to paint — the `<project> · <hh:mm>` session lines of
+ * `lib/sessions.ts` and the `kitty · <tab> · activa|inactiva` lines of `lib/kitty.ts` — is gone: the orchestrator
+ * gets the report itself (S22) and translates it for the human (S21), so painting the same list here only duplicated
+ * a report nobody acted on. With nothing pending and no failure the monitor paints nothing at all, so `off` and an
+ * idle cycle are indistinguishable on screen — which is what S21 asks for.
+ *
+ * ## What it delivers, and to whom (S22)
+ *
+ * Every cycle the monitor publishes, for each persona session of the store (S14) that a session delegated, one
+ * progress record — the S8/S13/S14 fields (persona, project, current task, phase, minutes without progress,
+ * cwd/worktree), the last observed step and whether the session waits for a decision — into a shared store
+ * (`lib/session-progress.ts`). The record is rewritten only when that state changes, so one state change is one
+ * report. The monitor running inside the orchestrator session delivers the records addressed to it with
+ * `pi.sendMessage`, the one message-injection API `ExtensionAPI` gives an extension
+ * (`dist/core/extensions/types.d.ts:1312`); the type is `gs-monitor.progress` and it never forces a turn. Pending
+ * prompt announcements (S15) travel the same way, addressed to the same orchestrator.
+ *
+ * Who the orchestrator is comes from the package's own stores: the subagent task record of the child session carries
+ * `parentSessionId` next to its `sessionPath` (`lib/agents-protocol.ts:158,170`). A session nobody delegated has no
+ * orchestrator — the human is — so nothing is delivered for it.
+ *
+ * ## The blocking prompt (S15-S20)
+ *
+ * `pi.on("ui_prompt_start")` is the event Pi emits when it starts waiting on a blocking prompt (kind, title;
+ * `docs/extensions.md` "ui_prompt_start / ui_prompt_end", `UIPromptStartEvent` in
+ * `dist/core/extensions/types.d.ts:832-844`). The prompt is announced once, its alternatives read from the ask call
+ * the session file already recorded, and the mark appears on this session's status line until `ui_prompt_end`.
+ * An orchestrator reply that names an alternative arrives through the inbound cross-session channel
+ * (`custom`/`gentle-agents.orchestrator-message`, `extensions/gentle-agents.ts:1102`) and is applied with the
+ * available keyboard transport — kitty, herdr, tmux, in that order (`lib/prompt-keys.ts`). A reply naming no offered
+ * alternative presses nothing (S16); an alternative touching one of the six high-risk items is never applied and
+ * waits for the human (S17); an RDD review-consent prompt is a human decision and is never answered (S18); no
+ * transport, an unreadable prompt, an unreadable store or an unwritable record store each degrade to one line with
+ * the cause and the monitor keeps running (S19).
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { parseMonitorArgument } from "./lib/command.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
 import { defaultExec, type Exec } from "./lib/exec.ts"
-import { kittyLsArgs, loadKittyTabLines } from "./lib/kitty.ts"
 import {
 	createMonitor,
 	degradedLine,
 	errorCause,
+	firstLine,
 	type MonitorContext,
 	type MonitorTimers,
 } from "./lib/monitor.ts"
+import { resolvePromptTransport, selectAlternative } from "./lib/prompt-keys.ts"
+import {
+	alternativesText,
+	announcementOf,
+	clearPromptAnnouncement,
+	formatPromptMessage,
+	highRiskItem,
+	humanOnlyReason,
+	matchAlternative,
+	orchestratorReplyText,
+	parsePromptAnnouncements,
+	pendingMarkLine,
+	PROMPT_MESSAGE_TYPE,
+	promptRecordsFor,
+	resolvePromptWatchRoot,
+	writePromptAnnouncement,
+	type PromptAnnouncement,
+} from "./lib/prompt-watch.ts"
 import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
 import {
-	formatSessionLines,
-	resolveSessionsRoot,
-	scanSessionActivity,
-	SESSIONS_INTERVAL_MS,
-} from "./lib/sessions.ts"
+	delegationIndex,
+	delegationOf,
+	formatProgressMessage,
+	progressRecordOf,
+	progressStateOf,
+	PROGRESS_MESSAGE_TYPE,
+	publishProgressRecord,
+	readProgressRecords,
+	recordsFor,
+	resolveProgressRoot,
+	type Delegation,
+} from "./lib/session-progress.ts"
+import {
+	createSessionStateReader,
+	readOpenSessionPrompt,
+	SESSION_STATE_INTERVAL_MS,
+	SESSION_STATE_STALL_ENV,
+	SESSION_STATE_STALL_MS,
+} from "./lib/session-state.ts"
+import { resolveSessionsRoot } from "./lib/sessions.ts"
+import { readSubagentTasks, resolveSubagentTasksRoot } from "./lib/subagent-tasks.ts"
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
@@ -42,47 +109,310 @@ export interface SessionMonitorDeps {
 	exec?: Exec
 	timers?: MonitorTimers
 	now?: () => number
+	/** The pause between two reads of the prompt screen; tests inject a no-op. */
+	sleep?: (ms: number) => Promise<void>
 	/** The registry `/gs-monitor` drives; defaults to the process-wide one. */
 	registry?: MonitorRegistry
+}
+
+interface PromptEvent {
+	kind?: string
+	title?: string
+}
+
+interface SessionContext {
+	cwd?: string
+	ui?: { notify?: (message: string, level?: string) => void }
+	sessionManager?: {
+		getSessionDir?(): string
+		getSessionId?(): string
+		getSessionFile?(): string | undefined
+	}
+}
+
+/** One injected message: the shape `pi.sendMessage` accepts. */
+interface DeliveredMessage {
+	customType: string
+	content: string
+	display: boolean
+	details?: unknown
 }
 
 export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}): void {
 	const env = deps.env ?? process.env
 	const exec = deps.exec ?? defaultExec
 	const now = deps.now ?? (() => Date.now())
-	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSIONS_INTERVAL_MS)
+	const sleep = deps.sleep ?? defaultSleep
+	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSION_STATE_INTERVAL_MS)
+	const thresholdMs = readIntervalMs(env, SESSION_STATE_STALL_ENV, SESSION_STATE_STALL_MS)
 	const registry = deps.registry ?? monitorRegistry
+	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
+	const promptRoot = resolvePromptWatchRoot({ env, sessionsRoot })
+	const progressRoot = resolveProgressRoot({ env, sessionsRoot })
+	const tasksRoot = resolveSubagentTasksRoot({ env, homeDir: env.HOME })
+	// One reader per activation: a session file is parsed again only when it changed.
+	const reader = createSessionStateReader()
+	/** The prompt of this session that is open right now, announced once (S15). */
+	let pending: PromptAnnouncement | undefined
+	/** What this activation already delivered into its own session, so one state change is one report (S22). */
+	const delivered = new Set<string>()
 
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
 		intervalMs,
 		timers: deps.timers,
+		// S21: nothing to say paints nothing — no invented line, no raw report.
+		emptyMode: "clear",
 		refresh: async (ctx) => {
-			const root = resolveSessionsRoot({
-				env,
-				sessionDir: ctx.sessionManager?.getSessionDir?.(),
-				homeDir: env.HOME,
-			})
-			let lines: string[]
+			const lines: string[] = []
+			const nowMs = now()
+			let scan
 			try {
-				const sessions = scanSessionActivity(root, { nowMs: now(), windowMs: intervalMs })
-				lines = formatSessionLines(sessions, COMMAND)
+				scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
 			} catch (error) {
 				return [degradedLine(COMMAND, errorCause(error))]
 			}
-			// Outside a controllable kitty there is no tab state to report; keep the session lines as they are.
-			if (kittyLsArgs(env) === undefined) return lines
-			const kittyLines = await loadKittyTabLines({ env, exec, cwd: ctx.cwd, command: "kitty" })
-			return [...lines, ...kittyLines]
+
+			// The orchestrator of each delegated session, so the report can be addressed (S22).
+			let delegations: Map<string, Delegation>
+			try {
+				delegations = delegationIndex(readSubagentTasks(tasksRoot))
+			} catch (error) {
+				// A store that was never created only means no session was delegated; anything else is reported.
+				delegations = new Map()
+				if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
+			}
+
+			try {
+				for (const session of scan.sessions) {
+					const delegation = delegationOf(session, delegations)
+					if (delegation === undefined) continue
+					publishProgressRecord(progressRoot, progressRecordOf(progressStateOf(session, delegation), delegation, nowMs))
+				}
+			} catch (error) {
+				lines.push(degradedLine(COMMAND, errorCause(error)))
+			}
+
+			for (const failure of scan.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
+
+			const own = ownSessionId(ctx)
+			if (own !== undefined) {
+				try {
+					lines.push(...deliverToOrchestrator(own))
+				} catch (error) {
+					lines.push(degradedLine(COMMAND, errorCause(error)))
+				}
+			}
+
+			// While this session's prompt is open its own status line carries the mark; nothing else is painted.
+			return pending === undefined ? lines : [pendingMarkLine(pending, COMMAND), ...lines]
 		},
 	})
+
+	/**
+	 * Delivers into *this* session the reports and prompt announcements addressed to it, once per state change.
+	 * This is the delivery half of S22: the recipient's own extension injects the message, the same way Gentle Shell
+	 * delivers an inter-session notification (`extensions/gentle-agents.ts:1102,1827`).
+	 */
+	function deliverToOrchestrator(own: string): string[] {
+		const lines: string[] = []
+		const nowMs = now()
+
+		let reports
+		try {
+			reports = readProgressRecords(progressRoot)
+		} catch (error) {
+			return [degradedLine(COMMAND, errorCause(error))]
+		}
+		for (const failure of reports.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
+		for (const record of recordsFor(reports, own, nowMs)) {
+			const key = `progress:${record.sessionId}:${record.signature}`
+			if (delivered.has(key)) continue
+			const failure = send({
+				customType: PROGRESS_MESSAGE_TYPE,
+				content: formatProgressMessage(record, COMMAND),
+				display: true,
+				details: { gsMonitor: { sessionId: record.sessionId, orchestratorSessionId: own, signature: record.signature } },
+			})
+			if (failure !== undefined) {
+				lines.push(degradedLine(COMMAND, failure))
+				continue
+			}
+			delivered.add(key)
+		}
+
+		let announcements
+		try {
+			announcements = parsePromptAnnouncements(promptRoot)
+		} catch (error) {
+			return [...lines, degradedLine(COMMAND, errorCause(error))]
+		}
+		for (const failure of announcements.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
+		for (const announcement of promptRecordsFor(announcements, own, nowMs)) {
+			const key = `prompt:${announcement.sessionId}:${announcement.announcedAtMs}`
+			if (delivered.has(key)) continue
+			const failure = send({
+				customType: PROMPT_MESSAGE_TYPE,
+				content: formatPromptMessage(announcement, COMMAND),
+				display: true,
+				details: { gsMonitor: { sessionId: announcement.sessionId, orchestratorSessionId: own } },
+			})
+			if (failure !== undefined) {
+				lines.push(degradedLine(COMMAND, failure))
+				continue
+			}
+			delivered.add(key)
+		}
+		return lines
+	}
+
+	/** Injects one message into this session, and answers the cause instead of throwing when it cannot. */
+	function send(message: DeliveredMessage): string | undefined {
+		try {
+			pi.sendMessage(message, { deliverAs: "steer" })
+			return undefined
+		} catch (error) {
+			return errorCause(error)
+		}
+	}
+
+	function ownSessionId(ctx: SessionContext): string | undefined {
+		const id = ctx.sessionManager?.getSessionId?.()
+		return id === undefined || id.length === 0 ? undefined : id
+	}
+
+	/** The delegation of one session, so its prompt announcement reaches its orchestrator. */
+	function delegationOfSession(ctx: SessionContext): Delegation | undefined {
+		try {
+			const index = delegationIndex(readSubagentTasks(tasksRoot))
+			const file = ctx.sessionManager?.getSessionFile?.()
+			const id = ownSessionId(ctx)
+			if (file !== undefined && file.length > 0) {
+				const byFile = index.get(file)
+				if (byFile !== undefined) return byFile
+			}
+			return id === undefined ? undefined : index.get(id)
+		} catch {
+			// Without the task store there is no recipient: the prompt is still marked and can still be answered.
+			return undefined
+		}
+	}
 
 	// One code path per monitor: `/session-monitor` and `/gs-monitor` drive this same pair.
 	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
 
+	pi.on("ui_prompt_start", async (event: PromptEvent, ctx: SessionContext) => {
+		try {
+			// The prompt watch is part of the activation: `/session-monitor off` announces nothing and presses nothing.
+			if (!monitor.isActive()) return
+			const sessionId = ownSessionId(ctx)
+			// Pi coalesces nested prompts into one span, so a second start is the same prompt: announce it once.
+			if (pending !== undefined && pending.sessionId === sessionId) return
+			const open = readOpenSessionPrompt(ctx.sessionManager?.getSessionFile?.())
+			// S19: an unreadable session file costs the alternatives, never the announcement, the mark or the session.
+			if (open.cause !== undefined) notify(ctx, degradedLine(COMMAND, open.cause), "warning")
+			const delegation = delegationOfSession(ctx)
+			const announcement = announcementOf({
+				sessionId: sessionId ?? open.prompt?.sessionId ?? "sesión sin id",
+				persona: open.prompt?.persona,
+				kind: typeof event.kind === "string" ? event.kind : "prompt",
+				title: typeof event.title === "string" ? event.title : "",
+				openTool: open.prompt?.openTool,
+				openAsk: open.prompt?.openAsk,
+				orchestratorSessionId: delegation?.orchestratorSessionId,
+				nowMs: now(),
+			})
+			pending = announcement
+			try {
+				writePromptAnnouncement(promptRoot, announcement)
+			} catch (error) {
+				notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+			}
+			await monitor.renderNow()
+		} catch (error) {
+			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+		}
+	})
+
+	pi.on("ui_prompt_end", async (_event: PromptEvent, ctx: SessionContext) => {
+		try {
+			if (pending === undefined) return
+			const sessionId = pending.sessionId
+			pending = undefined
+			try {
+				clearPromptAnnouncement(promptRoot, sessionId)
+			} catch (error) {
+				notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+			}
+			await monitor.renderNow()
+		} catch (error) {
+			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+		}
+	})
+
+	pi.on("message_start", async (event: { message?: unknown }, ctx: SessionContext) => {
+		try {
+			if (!monitor.isActive()) return
+			await answerPendingPrompt(event?.message, ctx)
+		} catch (error) {
+			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+		}
+	})
+
+	/** S16-S19: apply a reply that names an offered alternative, or say why nothing was pressed. */
+	async function answerPendingPrompt(message: unknown, ctx: SessionContext): Promise<void> {
+		const reply = orchestratorReplyText(message)
+		const current = pending
+		if (reply === undefined || current === undefined) return
+		// S18: the RDD consent is never announced as decidable and is never answered, whoever asks.
+		if (current.humanOnly) {
+			notify(ctx, `${COMMAND} · ${humanOnlyReason()}: el prompt «${current.title}» no se contesta; no se envía ninguna tecla`, "warning")
+			return
+		}
+		const alternative = matchAlternative(reply, current.alternatives)
+		if (alternative === undefined) {
+			// S16: without a recognizable alternative no key is sent, and the reply is reported as not applicable.
+			notify(
+				ctx,
+				`${COMMAND} · respuesta no aplicable: «${firstLine(reply)}» no nombra ninguna alternativa ofrecida (${alternativesText(current.alternatives).replace(/^alternativas: /, "")}); no se envía ninguna tecla`,
+				"warning",
+			)
+			return
+		}
+		// S17: the six high-risk items decide before any key is pressed; the human gets the alternatives as they arrived,
+		// so the refusal repeats each label with the description that explains it.
+		const risk = highRiskItem(alternative)
+		if (risk !== undefined) {
+			notify(
+				ctx,
+				`${COMMAND} · respuesta no aplicada: la alternativa «${alternative.label}» toca el riesgo alto ${risk.item} (${risk.name}); ${alternativesText(current.alternatives, { descriptions: true })} — presentalas al humano tal como llegaron y esperá su respuesta; no se envía ninguna tecla`,
+				"warning",
+			)
+			return
+		}
+		const resolved = await resolvePromptTransport({ env, exec, cwd: ctx.cwd ?? "" })
+		if (resolved.transport === undefined) {
+			// S19: no remote control is a single line with the cause; the monitor keeps running.
+			notify(ctx, degradedLine(COMMAND, resolved.cause), "warning")
+			return
+		}
+		const selection = await selectAlternative({
+			transport: resolved.transport,
+			alternative,
+			exec,
+			cwd: ctx.cwd ?? "",
+			sleep,
+		})
+		if (!selection.ok) {
+			notify(ctx, degradedLine(COMMAND, selection.cause ?? "la alternativa no se pudo aplicar"), "warning")
+			return
+		}
+		notify(ctx, `${COMMAND} · alternativa aplicada en el prompt pendiente: ${alternative.label}`, "info")
+	}
+
 	pi.registerCommand(COMMAND, {
 		description:
-			"Muestra cuántas sesiones Pi tuvieron actividad en el último intervalo y la identidad de cada una. Uso: /session-monitor on|off.",
+			"Entrega al orquestador el reporte de avance de cada sesión delegada (tarea, último paso y si espera una decisión, una vez por cambio de estado) y aplica por teclado (kitty, herdr, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
@@ -99,14 +429,47 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		},
 	})
 
-	// The session runtime is torn down on quit, /reload, /new and /resume: never leave a timer behind.
+	// The session runtime is torn down on quit, /reload, /new and /resume: never leave a timer or an announcement behind.
 	pi.on("session_shutdown", () => {
 		registry.stop(COMMAND)
+		withdrawAnnouncement()
 	})
+
+	function withdrawAnnouncement(): void {
+		const current = pending
+		pending = undefined
+		if (current === undefined) return
+		try {
+			clearPromptAnnouncement(promptRoot, current.sessionId)
+		} catch {
+			// A record that cannot be withdrawn is a ghost the readers age out; never throw out of a shutdown.
+		}
+	}
 }
 
 export default sessionMonitor
 
+/** A missing store is not a failure: a machine with no delegated session simply has no delegation record. */
+function isMissing(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code
+	if (code === "ENOENT") return true
+	return errorCause(error).includes("ENOENT")
+}
+
+function notify(ctx: SessionContext, message: string, level: "info" | "warning"): void {
+	try {
+		ctx.ui?.notify?.(message, level)
+	} catch {
+		// A broken UI is not worth breaking the session over.
+	}
+}
+
 function seconds(ms: number): string {
 	return `${Math.round(ms / 1000)} s`
+}
+
+function defaultSleep(ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		setTimeout(resolve, ms)
+	})
 }

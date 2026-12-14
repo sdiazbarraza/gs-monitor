@@ -77,6 +77,8 @@ export interface SubagentTask {
 	agent: string
 	label: string
 	cwd: string
+	/** The orchestrator session that launched this child (`parentSessionId` in the record), when it kept one. */
+	parentSessionId: string | undefined
 	status: string
 	lastStep: string
 	/** `lastActivityAt` as the writer recorded it, or the file mtime when the record has none. */
@@ -268,6 +270,7 @@ function readTask(root: string, name: string): SubagentTask {
 		agent: line(record.agent, "subagente"),
 		label: line(record.label, record.id),
 		cwd: line(record.cwd, ""),
+		parentSessionId: optionalLine(record.parentSessionId),
 		status: record.status,
 		lastStep: line(record.lastStep, ""),
 		lastActivityMs: Math.round(lastActivityAt),
@@ -293,6 +296,13 @@ function openToolOf(items: unknown[]): SubagentToolCall | undefined {
 		return undefined
 	}
 	return undefined
+}
+
+/** A trimmed, single-line string, or undefined when the record did not keep one. */
+function optionalLine(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const line = firstLine(value)
+	return line.length === 0 ? undefined : line
 }
 
 function count(value: unknown): number {
