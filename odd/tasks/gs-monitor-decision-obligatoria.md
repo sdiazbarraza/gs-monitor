@@ -30,6 +30,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - S23: Rúbrica de PR en orden de prioridad: (1) checks rojos o conflicto, actuar; (2) PR de más de 400 líneas, dividir en PRs encadenados; (3) revisión pedida o consentimiento de review RDD pendiente, escalar al humano; (4) checks todavía corriendo, esperar sin bucle con la observación renovada; (5) nada que hacer, cerrar el registro con la evidencia observada.
 - S24: El estado de `gh` va con caché TTL en memoria y la evidencia de la acción queda en el registro del PR; cualquier fallo de `gh` degrada a «no disponible» con causa y nunca rompe la sesión.
 - S25: Migración del almacén legacy: un aviso pendiente que existe como `<session id>.json` del formato anterior se lee y se migra al log `.jsonl` por sesión sin perder su estado pendiente ni sus contadores, y nunca queda invisible para `resolveNotice` ni sin cierre. Un `.json` ilegible degrada a «no disponible» con causa y no se borra.
+- S26: El ack del orquestador no falla por contención del lease: cuando otro monitor tiene el lease de escritura, `resolveNotice` y `resolvePrDecision` esperan y reintentan de forma acotada (por defecto hasta 3 intentos con espera corta) hasta obtenerlo; al conseguirlo graban la decisión y cierran el aviso. Si se agota, devuelven un error claro de contención y el aviso queda pendiente, y el tope de reintentos de S19 sigue siendo la salida hacia el humano.
 
 ## Tasks
 
@@ -39,6 +40,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - T4 · S15-S18 y S20 · gentle-ai-worker · `pendiente` · lease con heartbeat, escritor único con revisión, escritura atómica, log append-only con compactación y caché TTL del evidence git · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
 - T5 · S21-S24 · gentle-ai-worker · 7 slices atómicos de ≤400 líneas: `74045dc` (334), `8c3310f` (335), `28a0888` (360), `ef6da1d` (375), `2652bf0` (386), `96a7f6c` (395), `9d1fc2d` (399) · árbol final idéntico a `t5-single` (`cdb8504`); spot check previo 50/50 · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh`.
 - T6 · S25 · gentle-ai-worker · `f7894cc` · 185 líneas; spot check 44/44; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · migra los avisos `.json` legacy al log `.jsonl` conservando estado, relojes y contadores.
+- T7 · S26 · gentle-ai-worker · `pendiente` · corrección del hallazgo R4-writer-lease-blocks-ack: el ack espera y reintenta el lease acotado · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/lib/pr-notice.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
 
 ## Log
 
@@ -66,3 +68,5 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - L22 (evidencia de T6): `f7894cc` entregado tras RED de 2 fallos y GREEN 44/44, con spot check 44/44; assess sin review por `under_budget`. Los dos hallazgos corroborados de la review de T4 (R3-001 y R4-legacy-json-store-abandoned) quedan cubiertos por S25.
 - L23 (verbatim): «si partelo en 3 slices», «7 de 400 o menos».
 - L24 (decisión del orquestador): el commit único `cdb8504` (2578 líneas) se partió en 7 slices de ≤400 líneas con el árbol final idéntico; la rama `t5-single` conserva el original. Cada slice es candidato propio para assess y review.
+- L25 (verbatim): «ok hazlo, implementalo».
+- L26 (decisión del humano): opción A aceptada; el hallazgo R4-writer-lease-blocks-ack se corrige como T7 en un commit acotado con contrato propio (S26).
