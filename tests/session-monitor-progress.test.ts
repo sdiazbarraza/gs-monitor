@@ -186,14 +186,31 @@ interface RegisteredCommand {
 	handler(args: string, ctx: unknown): Promise<void> | void
 }
 
+interface RegisteredTool {
+	name: string
+	description?: string
+	parameters?: unknown
+	execute(
+		toolCallId: string,
+		params: unknown,
+		signal?: unknown,
+		onUpdate?: unknown,
+		ctx?: unknown,
+	): Promise<{ content: { type?: string; text?: string }[]; details?: unknown }>
+}
+
 /** The stub Pi API: the command surface, the prompt events and `sendMessage` (the delivery into this session). */
 function makePi() {
 	const commands = new Map<string, RegisteredCommand>()
+	const tools = new Map<string, RegisteredTool>()
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>()
 	const sent: SentMessage[] = []
 	const api = {
 		registerCommand(name: string, options: RegisteredCommand) {
 			commands.set(name, options)
+		},
+		registerTool(tool: RegisteredTool) {
+			tools.set(tool.name, tool)
 		},
 		on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
 			const registered = handlers.get(event) ?? []
@@ -207,6 +224,7 @@ function makePi() {
 	return {
 		api,
 		commands,
+		tools,
 		sent,
 		async run(name: string, args: string, ctx: unknown) {
 			await commands.get(name)?.handler(args, ctx)
