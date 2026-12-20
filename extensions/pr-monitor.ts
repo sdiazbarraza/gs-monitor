@@ -39,9 +39,15 @@ import {
 	type MonitorTimers,
 } from "./lib/monitor.ts"
 import {
+	actionablePrNoticesFor,
+	deliverPrNoticeRecords,
+	formatPrDeadLetterEscalation,
+	formatPrNoticeReminder,
+	PR_NOTICE_MESSAGE_TYPE,
 	PR_RUBRIC,
 	PrDecisionValidationError,
 	prObservationOf,
+	readPrNoticeRecords,
 	resolvePrDecisionDecision,
 	resolvePrNoticeRoot,
 	RESOLVE_PR_DECISION_TOOL,
@@ -85,11 +91,19 @@ interface PrSessionContext {
 	}
 }
 
+interface DeliveredMessage {
+	customType: string
+	content: string
+	display: boolean
+	details?: unknown
+}
+
 export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	const env = deps.env ?? process.env
 	const exec = deps.exec ?? defaultExec
 	const now = deps.now ?? (() => Date.now())
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, PR_INTERVAL_MS)
+	const noticeMaxRetries = readNoticeMaxRetries(env)
 	const registry = deps.registry ?? monitorRegistry
 	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
 	const prNoticeRoot = resolvePrNoticeRoot({ env, sessionsRoot })
@@ -173,6 +187,37 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 		return id === undefined || id.length === 0 ? undefined : id
 	}
 
+	function notify(ctx: PrSessionContext, message: string, level: "info" | "warning"): void {
+		try {
+			ctx.ui?.notify?.(message, level)
+		} catch {
+			// A broken UI is never worth breaking the session over.
+		}
+	}
+
+	/** The actionable pending PR notices addressed to this session, with the read failures as degradation lines. */
+	function pendingPrNoticesFor(own: string): {
+		notices: ReturnType<typeof actionablePrNoticesFor>
+		failures: string[]
+	} {
+		const scan = readPrNoticeRecords(prNoticeRoot)
+		return {
+			notices: actionablePrNoticesFor(scan.records, own),
+			failures: scan.failures.map((failure) => `${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`),
+		}
+	}
+
+	/** Records one delivery round and escalates any dead-lettered PR notice visibly to the human (S19). */
+	function deliverPendingPrNotices(
+		notices: ReturnType<typeof actionablePrNoticesFor>,
+		ctx: PrSessionContext,
+	) {
+		const outcome = deliverPrNoticeRecords(prNoticeRoot, notices, now(), noticeMaxRetries)
+		for (const record of outcome.deadLettered) {
+			notify(ctx, formatPrDeadLetterEscalation(record, COMMAND), "warning")
+		}
+		return outcome.delivered
+	}
 
 	// S5-S7 analogue for PRs: the orchestrator records its PR decision with a tool (S22).
 	if (typeof pi.registerTool === "function") {
@@ -272,6 +317,61 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 			ctx.ui.notify("pr-monitor desactivado.", "info")
 		},
 	})
+
+	// S22: while an actionable PR notice is addressed to this orchestrator, re-inject it as hidden context.
+	pi.on("before_agent_start", async (_event: unknown, ctx: PrSessionContext) => {
+		try {
+			if (!monitor.isActive()) return undefined
+			const own = ownSessionId(ctx)
+			if (own === undefined) return undefined
+			const pending = pendingPrNoticesFor(own)
+			for (const line of pending.failures) notify(ctx, line, "warning")
+			const notices = deliverPendingPrNotices(pending.notices, ctx)
+			if (notices.length === 0) return undefined
+			return {
+				message: {
+					customType: PR_NOTICE_MESSAGE_TYPE,
+					content: formatPrNoticeReminder(notices, COMMAND),
+					display: false,
+					details: { gsMonitor: { pendingPrs: notices.map((notice) => notice.pr), orchestratorSessionId: own } },
+				} satisfies DeliveredMessage,
+			}
+		} catch (error) {
+			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+			return undefined
+		}
+	})
+
+	// S22: the turn_end guard for actionable PRs. It is unconditional and its failure never hangs the turn (S3).
+	pi.on(
+		"turn_end",
+		async (
+			event: { outcome?: string; toolResults?: unknown[]; entries?: unknown[] } | undefined,
+			ctx: PrSessionContext,
+		) => {
+			try {
+				if (!monitor.isActive()) return undefined
+				const own = ownSessionId(ctx)
+				if (own === undefined) return undefined
+				const pending = pendingPrNoticesFor(own)
+				for (const line of pending.failures) notify(ctx, line, "warning")
+				const notices = deliverPendingPrNotices(pending.notices, ctx)
+				if (notices.length === 0) return undefined
+				const entries = Array.isArray(event?.entries) ? [...event.entries] : []
+				entries.push({
+					type: "custom_message",
+					customType: PR_NOTICE_MESSAGE_TYPE,
+					content: formatPrNoticeReminder(notices, COMMAND),
+					display: false,
+					details: { gsMonitor: { pendingPrs: notices.map((notice) => notice.pr), orchestratorSessionId: own } },
+				})
+				return { entries, continue: true }
+			} catch (error) {
+				notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+				return undefined
+			}
+		},
+	)
 
 	// The session runtime is torn down on quit, /reload, /new and /resume: never leave a timer behind.
 	pi.on("session_shutdown", () => {

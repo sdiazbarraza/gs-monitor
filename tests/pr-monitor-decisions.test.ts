@@ -347,6 +347,242 @@ test("S21: each watched PR owns a record with branch, head, checks, changed line
 	}
 })
 
+test("S23: PR rubric follows priority order and closes with observed evidence", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW + 120_000 }
+		const prs: unknown[] = [
+			prPayload(1, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				additions: 500,
+				reviewDecision: "REVIEW_REQUIRED",
+			}),
+			prPayload(2, {
+				mergeable: "CONFLICTING",
+				additions: 500,
+			}),
+			prPayload(3, { additions: 401, deletions: 0 }),
+			prPayload(4, {
+				reviewDecision: "REVIEW_REQUIRED",
+				additions: 50,
+				deletions: 0,
+			}),
+			prPayload(5, {
+				labels: [{ name: "session:dona" }, { name: "rdd:review-consent" }],
+				additions: 50,
+				deletions: 0,
+			}),
+			prPayload(6, {
+				statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null }],
+				additions: 50,
+				deletions: 0,
+			}),
+			prPayload(7, { additions: 50, deletions: 0 }),
+		]
+		const harness = await activate(store, () => prs, clock)
+
+		assert.equal(prRecord(store, 1)?.category, "act", "red checks outrank split and escalation")
+		assert.equal(prRecord(store, 2)?.category, "act", "conflict is an act condition")
+		assert.equal(prRecord(store, 3)?.category, "split", "more than 400 lines splits into chained PRs")
+		assert.equal(prRecord(store, 4)?.category, "escalate", "requested review escalates to the human")
+		assert.equal(prRecord(store, 5)?.category, "escalate", "pending RDD review consent escalates to the human")
+		assert.equal(prRecord(store, 6)?.category, "wait")
+		assert.equal(prRecord(store, 6)?.actionable, false)
+		assert.equal(prRecord(store, 7)?.category, "close")
+
+		const closed = prRecord(store, 7)
+		assert.equal(closed?.status, "closed")
+		assert.equal(closed?.reason, "nothing-to-do")
+		const evidence = closed?.evidence as Record<string, unknown> | undefined
+		assert.equal(evidence?.branch, "feat/pr-7")
+		assert.equal(evidence?.head, "head-7")
+		assert.equal(evidence?.checks, "ok")
+		assert.equal(evidence?.changedLines, 50)
+
+		// The pending-observation PR disappears from gh: its record closes with the observed evidence too.
+		const waitFile = noticeFiles(store).find((file) => latestRecord(file).pr === 6)
+		assert.ok(waitFile)
+		prs.splice(5, 1)
+		prs.splice(6, 1)
+		clock.now += 120_000
+		await harness.timers.tick()
+		const gone = latestRecord(waitFile)
+		assert.equal(gone.status, "closed")
+		assert.equal(gone.reason, "disappeared")
+		assert.equal((gone.evidence as Record<string, unknown>)?.branch, "feat/pr-6")
+		assert.equal((gone.evidence as Record<string, unknown>)?.checks, "pendiente")
+		assert.equal(prRecord(store, 7)?.status, "closed", "a closed nothing-to-do record stays closed")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S22: an actionable PR blocks turn_end with hidden context and resolvePrDecision records action, reason, next step and evidence", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [
+			prPayload(14, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				reviewDecision: "REVIEW_REQUIRED",
+			}),
+		]
+		const harness = await activate(store, () => prs, clock)
+		const tool = harness.pi.tools.get("resolvePrDecision")
+		assert.ok(tool, "pr-monitor must register the resolvePrDecision tool")
+
+		const before = (await harness.pi.emit(
+			"before_agent_start",
+			{ type: "before_agent_start", messageType: "user", prompt: "hola" },
+			harness.ctx,
+		))[0] as { message?: { customType?: string; content?: string; display?: boolean } } | undefined
+		assert.equal(before?.message?.customType, PR_NOTICE_MESSAGE_TYPE)
+		assert.equal(before?.message?.display, false, "PR reminders are hidden context")
+		const reminder = String(before?.message?.content ?? "")
+		assert.match(reminder, /PR #14/)
+		assert.match(reminder, /feat\/pr-14/)
+		assert.match(reminder, /head-14/)
+		assert.match(reminder, /checks rojos/)
+		assert.match(reminder, /resolvePrDecision\(\{ pr: 14/)
+
+		const ended = (await harness.pi.emit(
+			"turn_end",
+			{ type: "turn_end", outcome: "completed", toolResults: [], entries: [] },
+			harness.ctx,
+		))[0] as { continue?: boolean; entries?: { customType?: string; content?: string; display?: boolean }[] } | undefined
+		assert.equal(ended?.continue, true)
+		assert.equal(ended?.entries?.at(-1)?.customType, PR_NOTICE_MESSAGE_TYPE)
+		assert.equal(ended?.entries?.at(-1)?.display, false)
+		assert.match(String(ended?.entries?.at(-1)?.content ?? ""), /resolvePrDecision/)
+
+		const result = await tool!.execute(
+			"call_ok",
+			{
+				pr: 14,
+				action: "revisar checks rojos y relanzar CI",
+				reason: "paso 1 · checks rojos: actuar",
+				nextStep: "esperar a que CI vuelva a verde",
+				evidence: "gh run rerun 1234",
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.match(String(result.content[0]?.text ?? ""), /PR #14/)
+		const resolved = prRecord(store, 14)
+		assert.equal(resolved?.status, "resolved")
+		assert.equal(resolved?.branch, "feat/pr-14")
+		assert.equal(resolved?.head, "head-14")
+		assert.equal(resolved?.checks, "falla")
+		const decision = resolved?.decision as Record<string, unknown>
+		assert.equal(decision.type, "action")
+		assert.equal(decision.action, "revisar checks rojos y relanzar CI")
+		assert.equal(decision.reason, "paso 1 · checks rojos: actuar")
+		assert.equal(decision.nextStep, "esperar a que CI vuelva a verde")
+		assert.equal(decision.evidence, "gh run rerun 1234")
+		assert.equal(decision.recordedAtMs, NOW)
+		assert.equal(typeof decision.timestamp, "string")
+
+		// Once decided, the turn closes and nothing is re-injected.
+		assert.equal(
+			(await harness.pi.emit(
+				"turn_end",
+				{ type: "turn_end", outcome: "completed", toolResults: [], entries: [] },
+				harness.ctx,
+			))[0],
+			undefined,
+		)
+		assert.equal(
+			(await harness.pi.emit(
+				"before_agent_start",
+				{ type: "before_agent_start", messageType: "user", prompt: "hola" },
+				harness.ctx,
+			))[0],
+			undefined,
+		)
+
+		// Escalating to the human is a valid decision and keeps question and alternatives as they arrived.
+		prs.push(
+			prPayload(15, {
+				reviewDecision: "REVIEW_REQUIRED",
+				additions: 50,
+				deletions: 0,
+			}),
+		)
+		clock.now += 120_000
+		await harness.timers.tick()
+		const escalation = await tool!.execute(
+			"call_escalate",
+			{
+				pr: 15,
+				type: "escalate",
+				action: "escalate",
+				reason: "paso 3 · revisión pedida: escalar al humano",
+				nextStep: "esperar respuesta humana",
+				evidence: "orchestrator_send_message enviado",
+				question: "¿Aprobar la revisión de #15?",
+				alternatives: ["Aprobar", "Rechazar"],
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.match(String(escalation.content[0]?.text ?? ""), /escalate/)
+		const escalatedDecision = prRecord(store, 15)?.decision as Record<string, unknown>
+		assert.equal(escalatedDecision.type, "escalate")
+		assert.equal(escalatedDecision.question, "¿Aprobar la revisión de #15?")
+		assert.deepEqual(escalatedDecision.alternatives, ["Aprobar", "Rechazar"])
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S22/S6: resolvePrDecision rejects empty reason, unknown PR and missing evidence without touching the record", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [
+			prPayload(16, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				additions: 50,
+				deletions: 0,
+			}),
+		]
+		const harness = await activate(store, () => prs, clock)
+		const tool = harness.pi.tools.get("resolvePrDecision")
+		assert.ok(tool)
+		const before = snapshotDirectory(store.prNotices)
+		const cases = [
+			{ params: { pr: 16, action: "actuar", reason: "   ", evidence: "gh run rerun 1234" } },
+			{ params: { pr: 999, action: "actuar", reason: "paso 1", evidence: "gh run rerun 1234" } },
+			{ params: { pr: 16, action: "actuar", reason: "paso 1" } },
+		]
+		for (const item of cases) {
+			await assert.rejects(
+				() => tool!.execute("call_bad", item.params, undefined, undefined, harness.ctx),
+				(error: Error) => {
+					assert.match(error.message, /^resolvePrDecision · error de validación: /)
+					return true
+				},
+			)
+			assert.deepEqual(snapshotDirectory(store.prNotices), before, "a rejected call must not rewrite the record")
+		}
+		// The pending record is still unresolved and the turn is still blocked.
+		const ended = (await harness.pi.emit(
+			"turn_end",
+			{ type: "turn_end", outcome: "completed", toolResults: [], entries: [] },
+			harness.ctx,
+		))[0] as { continue?: boolean } | undefined
+		assert.equal(ended?.continue, true)
+		assert.equal(prRecord(store, 16)?.status, "pending")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 test("S24: gh state is cached in memory with TTL and a gh failure degrades to no disponible with cause without touching records", async () => {
 	const store = makeStore()
 	try {
@@ -403,6 +639,69 @@ test("S24: gh state is cached in memory with TTL and a gh failure degrades to no
 		assert.match(String(report?.message.content ?? ""), /^\[pr-monitor\]\n\npr-monitor · no disponible: gh pr list falló: HTTP 500: boom/)
 		assert.deepEqual(snapshotDirectory(store.prNotices), before)
 		assert.equal(timers.list.filter((handle) => !handle.cleared).length, 1)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S19/S22: PR dead-letter escalates visibly and cuts the turn_end loop", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [
+			prPayload(21, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				additions: 50,
+				deletions: 0,
+			}),
+		]
+		const harness = await activate(store, () => prs, clock, {
+			env: { GS_MONITOR_NOTICE_MAX_RETRIES: "1" },
+		})
+		const turnEnd = () =>
+			harness.pi
+				.emit("turn_end", { type: "turn_end", outcome: "completed", toolResults: [], entries: [] }, harness.ctx)
+				.then((results) => results[0] as { continue?: boolean } | undefined)
+
+		assert.equal((await turnEnd())?.continue, true)
+		assert.equal((await turnEnd())?.continue, true)
+		assert.equal((await turnEnd())?.continue, undefined, "dead-letter lets the turn close")
+		const dead = prRecord(store, 21)
+		assert.equal(dead?.status, "dead-letter")
+		assert.equal(dead?.escalatedToHuman, true)
+		assert.equal((dead?.evidence as Record<string, unknown>)?.attempts, 2)
+		const visible = harness.ui.notices.find((entry) => /dead-letter/i.test(entry.message))
+		assert.ok(visible, "dead-letter escalation is visible to the human")
+		assert.match(visible?.message ?? "", /PR #21/)
+		const noticesBefore = harness.ui.notices.length
+		assert.equal((await turnEnd())?.continue, undefined)
+		assert.equal(harness.ui.notices.length, noticesBefore, "dead-letter does not escalate or block again")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S21/S22: a PR whose checks only wait does not block the turn", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [
+			prPayload(30, {
+				statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null }],
+				additions: 50,
+				deletions: 0,
+			}),
+		]
+		const harness = await activate(store, () => prs, clock)
+		assert.equal(prRecord(store, 30)?.category, "wait")
+		const ended = (await harness.pi.emit(
+			"turn_end",
+			{ type: "turn_end", outcome: "completed", toolResults: [], entries: [] },
+			harness.ctx,
+		))[0]
+		assert.equal(ended, undefined, "waiting for running checks must not loop the turn")
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}
