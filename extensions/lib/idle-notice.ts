@@ -87,6 +87,14 @@ const NOTICE_WRITER_TTL_MS = 30_000
 export const NOTICE_MAX_RETRIES = 3
 /** Environment override of the notice retry cap (S19). */
 export const NOTICE_MAX_RETRIES_ENV = "GS_MONITOR_NOTICE_MAX_RETRIES"
+/** Total attempts to take the writer lease for an orchestrator ack before reporting contention (S26). */
+export const NOTICE_ACK_MAX_ATTEMPTS = 3
+/** Environment override of the ack writer-lease attempts (S26). */
+export const NOTICE_ACK_MAX_ATTEMPTS_ENV = "GS_MONITOR_NOTICE_ACK_ATTEMPTS"
+/** Short wait between ack writer-lease attempts (S26). */
+export const NOTICE_ACK_RETRY_MS = 50
+/** Environment override of the short wait between ack writer-lease attempts (S26). */
+export const NOTICE_ACK_RETRY_MS_ENV = "GS_MONITOR_NOTICE_ACK_RETRY_MS"
 /** Bound on the assistant line and other free-text fields carried by a notice. */
 export const NOTICE_TEXT_MAX = 120
 const NOTICE_FIELD_MAX = 80
@@ -833,6 +841,55 @@ const PROCESS_WRITER_OWNER = `pid-${process.pid}-${Math.random().toString(36).sl
 /** The writer lease used by this process's monitor operations, shared so they do not fence each other out. */
 export function acquireMonitorNoticeWriter(root: string, nowMs: number): NoticeWriterLease | undefined {
 	return acquireNoticeWriter(root, PROCESS_WRITER_OWNER, nowMs, NOTICE_WRITER_TTL_MS)
+}
+
+export interface NoticeWriterRetryOptions {
+	env?: MonitorEnv
+	maxAttempts?: number
+	retryMs?: number
+	/** Test seam: replaces the blocking short wait; receives the wait in milliseconds. */
+	wait?: (ms: number) => void
+}
+
+/** The total ack lease attempts configured for this activation (S26); invalid values fall back to the default. */
+export function readNoticeAckMaxAttempts(env?: MonitorEnv): number {
+	return readIntervalMs(env, NOTICE_ACK_MAX_ATTEMPTS_ENV, NOTICE_ACK_MAX_ATTEMPTS)
+}
+
+/** The short wait between ack lease attempts (S26); invalid values fall back to the default. */
+export function readNoticeAckRetryMs(env?: MonitorEnv): number {
+	return readIntervalMs(env, NOTICE_ACK_RETRY_MS_ENV, NOTICE_ACK_RETRY_MS)
+}
+
+function waitSync(ms: number): void {
+	if (ms <= 0) return
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/**
+ * Acquires the store's single-writer lease for an orchestrator ack, waiting and retrying a bounded number of times
+ * while another monitor holds it (S26). Returns undefined once every attempt was fenced out; the caller reports
+ * contention without writing anything, so the notice stays pending.
+ */
+export function acquireNoticeWriterForAck(
+	root: string,
+	nowMs: number,
+	options: NoticeWriterRetryOptions = {},
+): NoticeWriterLease | undefined {
+	const env = options.env ?? process.env
+	const maxAttempts = Math.max(1, options.maxAttempts ?? readNoticeAckMaxAttempts(env))
+	const retryMs = options.retryMs ?? readNoticeAckRetryMs(env)
+	const wait = options.wait ?? waitSync
+	let attemptNowMs = nowMs
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		const writer = acquireMonitorNoticeWriter(root, attemptNowMs)
+		if (writer !== undefined) return writer
+		if (attempt < maxAttempts) {
+			wait(retryMs)
+			attemptNowMs += retryMs
+		}
+	}
+	return undefined
 }
 
 function readNoticeWriter(root: string): NoticeWriterLease | undefined {

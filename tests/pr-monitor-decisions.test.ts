@@ -725,3 +725,113 @@ test("S21: a child session's pr-monitor addresses the orchestrator session", asy
 		rmSync(store.base, { recursive: true, force: true })
 	}
 })
+
+// ---------------------------------------------------------------- S26: ack under writer-lease contention
+
+function writeForeignPrWriterLease(root: string, expiresAtMs: number): void {
+	mkdirSync(root, { recursive: true })
+	writeFileSync(
+		join(root, ".writer.json"),
+		`${JSON.stringify({
+			schema: "gs-monitor.notice-writer/v1",
+			ownerId: "otro-monitor-simulado",
+			fencingToken: 42,
+			heartbeatAtMs: NOW,
+			expiresAtMs,
+		})}\n`,
+	)
+}
+
+test("S26: resolvePrDecision waits for a foreign writer lease and closes the PR record once a later attempt acquires it", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [
+			prPayload(40, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				additions: 50,
+				deletions: 0,
+			}),
+		]
+		const harness = await activate(store, () => prs, clock)
+		assert.equal(prRecord(store, 40)?.status, "pending")
+		// Still active on the first attempt and expired before the next one (default short wait).
+		writeForeignPrWriterLease(store.prNotices, NOW + 20)
+		const tool = harness.pi.tools.get("resolvePrDecision")
+		assert.ok(tool)
+		const result = await tool!.execute(
+			"call_pr_contended_ok",
+			{
+				pr: 40,
+				action: "revisar checks rojos y relanzar CI",
+				reason: "paso 1 · checks rojos: actuar",
+				nextStep: "esperar a que CI vuelva a verde",
+				evidence: "gh run rerun 4040",
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.match(String(result.content[0]?.text ?? ""), /PR #40/)
+		const resolved = prRecord(store, 40)
+		assert.equal(resolved?.status, "resolved")
+		assert.equal((resolved?.decision as Record<string, unknown>).evidence, "gh run rerun 4040")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S26: resolvePrDecision exhausts its bounded lease retries with a contention error leaving the PR record pending", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [
+			prPayload(41, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				additions: 50,
+				deletions: 0,
+			}),
+		]
+		const harness = await activate(store, () => prs, clock)
+		writeForeignPrWriterLease(store.prNotices, NOW + 1_000_000)
+		const before = snapshotDirectory(store.prNotices)
+		const tool = harness.pi.tools.get("resolvePrDecision")
+		assert.ok(tool)
+		await assert.rejects(
+			() =>
+				tool!.execute(
+					"call_pr_contended_fail",
+					{
+						pr: 41,
+						action: "revisar checks rojos y relanzar CI",
+						reason: "paso 1 · checks rojos: actuar",
+						nextStep: "esperar a que CI vuelva a verde",
+						evidence: "gh run rerun 4141",
+					},
+					undefined,
+					undefined,
+					harness.ctx,
+				),
+			(error: unknown) => {
+				const message = String(error instanceof Error ? error.message : error)
+				assert.match(message, /contenci[oó]n/i)
+				assert.match(message, /lease|escritor/i)
+				return true
+			},
+		)
+		assert.deepEqual(snapshotDirectory(store.prNotices), before, "the failed ack must not rewrite the PR store")
+		assert.equal(prRecord(store, 41)?.status, "pending")
+		// Once the foreign monitor releases its lease, the still-pending record blocks the turn through the normal path.
+		writeForeignPrWriterLease(store.prNotices, NOW - 1)
+		const ended = (await harness.pi.emit(
+			"turn_end",
+			{ type: "turn_end", outcome: "completed", toolResults: [], entries: [] },
+			harness.ctx,
+		))[0] as { continue?: boolean } | undefined
+		assert.equal(ended?.continue, true, "the pending PR notice still blocks the turn through the normal path")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})

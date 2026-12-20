@@ -2356,3 +2356,125 @@ test("an unreadable legacy .json notice degrades to no disponible with its cause
 		rmSync(store.base, { recursive: true, force: true })
 	}
 })
+
+// ---------------------------------------------------------------- S26: ack under writer-lease contention
+
+function writeForeignWriterLease(root: string, expiresAtMs: number): void {
+	mkdirSync(root, { recursive: true })
+	writeFileSync(
+		join(root, ".writer.json"),
+		`${JSON.stringify({
+			schema: "gs-monitor.notice-writer/v1",
+			ownerId: "otro-monitor-simulado",
+			fencingToken: 42,
+			heartbeatAtMs: NOW,
+			expiresAtMs,
+		})}\n`,
+	)
+}
+
+test("S26: resolveNotice waits for a foreign writer lease and closes the notice once a later attempt acquires it", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_NOTICE_ACK_RETRY_MS: "1", GS_MONITOR_NOTICE_ACK_ATTEMPTS: "3" },
+		})
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		// The foreign lease is still active on the first two attempts and expires before the third one.
+		writeForeignWriterLease(store.notices, NOW + 2)
+		const tool = resolveNoticeTool(harness)
+		const result = await tool.execute(
+			"call_contended_ok",
+			{
+				sessionId: CHILD,
+				action: "gs-tab polar",
+				reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+				nextStep: "relanzar polar",
+				evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.match(String(result.content.map((item) => item.text ?? "").join("\n")), new RegExp(CHILD))
+		const closed = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(closed.status, "resolved")
+		assert.equal((closed.decision as Record<string, unknown>).evidence, `gs-tab polar desde ${WORKTREE_ROOT}`)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S26: resolveNotice exhausts its bounded lease retries with a contention error leaving the notice pending", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_NOTICE_ACK_RETRY_MS: "1", GS_MONITOR_NOTICE_ACK_ATTEMPTS: "3" },
+		})
+		const noticePath = noticeLogPath(store, CHILD)
+		writeForeignWriterLease(store.notices, NOW + 1_000_000)
+		const before = snapshotDirectory(store.notices)
+		const tool = resolveNoticeTool(harness)
+		await assert.rejects(
+			() =>
+				tool.execute(
+					"call_contended_fail",
+					{
+						sessionId: CHILD,
+						action: "gs-tab polar",
+						reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+						nextStep: "relanzar polar",
+						evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+					},
+					undefined,
+					undefined,
+					harness.ctx,
+				),
+			(error: unknown) => {
+				const message = String(error instanceof Error ? error.message : error)
+				assert.match(message, /contenci[oó]n/i)
+				assert.match(message, /lease|escritor/i)
+				return true
+			},
+		)
+		assert.deepEqual(snapshotDirectory(store.notices), before, "the failed ack must not rewrite the store")
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+		const ended = (await harness.pi.emit(
+			"turn_end",
+			{
+				type: "turn_end",
+				turnIndex: 0,
+				message: {},
+				toolResults: [],
+				outcome: "completed",
+				entries: [],
+				context: {},
+				messageEntryId: "m1",
+				toolResultEntryIds: [],
+				continue: false,
+			},
+			harness.ctx,
+		))[0] as { continue?: boolean } | undefined
+		assert.equal(ended?.continue, true, "the pending notice still blocks the turn through the normal path")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
