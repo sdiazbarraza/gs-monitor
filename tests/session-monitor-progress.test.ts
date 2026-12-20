@@ -1032,3 +1032,332 @@ test("a pending notice clears when the session advances or is relaunched and not
 	}
 })
 
+test("turn_end never hangs the session when enforcement fails: a no disponible line is reported and the notice stays pending (S3, S9)", async () => {
+	const store = makeStore()
+	try {
+		const brokenSessions = join(store.base, "broken-sessions")
+		writeFileSync(brokenSessions, "no es un directorio")
+		mkdirSync(store.notices, { recursive: true })
+		const noticePath = noticeLogPath(store, CHILD)
+		writeFileSync(
+			noticePath,
+			JSON.stringify({
+				schema: NOTICE_SCHEMA,
+				status: "pending",
+				sessionId: CHILD,
+				persona: "polar",
+				project: "home-dona-Proyectos-alfa",
+				tab: CHILD_CWD,
+				cwd: CHILD_CWD,
+				minutes: 8,
+				phase: "idle",
+				lastStep: "edit",
+				orchestratorSessionId: ORCHESTRATOR,
+				firstSeenAtMs: NOW - 8 * 60_000,
+				updatedAtMs: NOW - 60_000,
+			}),
+		)
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_SESSIONS_DIR: brokenSessions } })
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const result = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(result, undefined, "the turn may close when enforcement fails")
+		assert.match(harness.ui.notices.at(-1)?.message ?? "", /^session-monitor · no disponible: /)
+		assert.match(harness.ui.notices.at(-1)?.message ?? "", /broken-sessions/)
+		assert.equal(readNoticeLatest(noticePath).status, "pending", "the notice stays pending")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an unreadable notice JSON degrades to a no disponible line and never breaks the turn (S9)", async () => {
+	const store = makeStore()
+	try {
+		// No session is stuck, so the corrupt notice is not healed by the sync; it stays as evidence of the failure.
+		store.writeSession({ sessionId: CHILD, persona: "polar", cwd: WORKTREE_CWD, worktree: WORKTREE_ROOT, mtimeMs: NOW - 30_000 })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		mkdirSync(store.notices, { recursive: true })
+		writeFileSync(noticePath, "{not json")
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const result = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(result, undefined)
+		assert.match(harness.ui.notices.at(-1)?.message ?? "", new RegExp(`^session-monitor · no disponible: .*${CHILD}\\.json`))
+		assert.equal(readFileSync(noticePath, "utf8"), "{not json")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S5-S7: resolveNotice
+
+function resolveNoticeTool(harness: Activation): RegisteredTool {
+	const tool = harness.pi.tools.get("resolveNotice")
+	assert.ok(tool, "session-monitor must register the resolveNotice tool")
+	return tool
+}
+
+function snapshotDirectory(dir: string, prefix = ""): Map<string, string> {
+	const snapshot = new Map<string, string>()
+	if (!existsSync(dir)) return snapshot
+	for (const entry of readdirSync(dir, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
+		const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`
+		const full = join(dir, entry.name)
+		if (entry.isDirectory()) {
+			for (const [name, content] of snapshotDirectory(full, relative)) snapshot.set(name, content)
+		} else {
+			snapshot.set(relative, readFileSync(full, "utf8"))
+		}
+	}
+	return snapshot
+}
+
+test("resolveNotice records session, notice, action, reason, next step, evidence and timestamp and closes the notice as resolved (S5)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		const before = readNoticeLatest(noticePath) as Record<string, unknown>
+		const tool = resolveNoticeTool(harness)
+		assert.equal(typeof tool.description, "string")
+		assert.ok(tool.description.length > 0, "the tool must describe itself")
+
+		const reason = "paso 3: está inactiva con trabajo pendiente, relanzar con gs-tab"
+		const nextStep = "relanzar polar desde su worktree y devolverle la unidad pendiente"
+		const evidence = `gs-tab polar desde ${WORKTREE_ROOT}`
+		const result = await tool.execute(
+			"call_1",
+			{
+				sessionId: CHILD,
+				type: "action",
+				action: "gs-tab polar",
+				reason,
+				nextStep,
+				evidence,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.match(String(result.content.map((item) => item.text ?? "").join("\n")), new RegExp(CHILD))
+
+		const closed = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(closed.status, "resolved")
+		assert.equal(closed.closedAtMs, NOW)
+		// The notice keeps its original identity and counters; only the closure is added.
+		assert.equal(closed.sessionId, CHILD)
+		assert.equal(closed.persona, "polar")
+		assert.equal(closed.firstSeenAtMs, before.firstSeenAtMs)
+		assert.equal(closed.minutes, before.minutes)
+		assert.equal(closed.orchestratorSessionId, ORCHESTRATOR)
+		const decision = closed.decision as Record<string, unknown>
+		assert.equal(decision.sessionId, CHILD)
+		assert.equal(decision.notice, CHILD)
+		assert.equal(decision.action, "gs-tab polar")
+		assert.equal(decision.reason, reason)
+		assert.equal(decision.nextStep, nextStep)
+		assert.equal(decision.evidence, evidence)
+		assert.equal(decision.recordedAtMs, NOW)
+		assert.equal(typeof decision.timestamp, "string")
+		assert.ok(!Number.isNaN(Date.parse(String(decision.timestamp))))
+
+		// Once resolved, the reminder and the turn-end guard no longer block.
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("resolveNotice rejects an empty reason, an unknown notice and an action without evidence leaving notice and counters intact (S6)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		const noticeBefore = readFileSync(noticePath, "utf8")
+		const noticesBefore = snapshotDirectory(store.notices)
+		const progressBefore = snapshotDirectory(store.progress)
+		const tool = resolveNoticeTool(harness)
+		const cases: { label: string; params: Record<string, unknown> }[] = [
+			{
+				label: "empty reason",
+				params: { sessionId: CHILD, action: "gs-tab polar", reason: "   ", nextStep: "relanzar", evidence: "gs-tab polar" },
+			},
+			{
+				label: "unknown notice",
+				params: {
+					sessionId: "01a27171-0000-7000-8000-000000000099",
+					action: "gs-tab polar",
+					reason: "paso 3: relanzar",
+					nextStep: "relanzar",
+					evidence: "gs-tab polar",
+				},
+			},
+			{
+				label: "action without evidence",
+				params: { sessionId: CHILD, action: "gs-tab polar", reason: "paso 3: relanzar", nextStep: "relanzar", evidence: "  " },
+			},
+		]
+		for (const testCase of cases) {
+			await assert.rejects(
+				() => tool.execute("call_bad", testCase.params, undefined, undefined, harness.ctx),
+				(error: unknown) => {
+					assert.match(String(error instanceof Error ? error.message : error), /validaci[oó]n/i, testCase.label)
+					return true
+				},
+				testCase.label,
+			)
+			assert.equal(readFileSync(noticePath, "utf8"), noticeBefore, `${testCase.label} must leave the notice untouched`)
+			assert.equal(readNoticeLatest(noticePath).status, "pending")
+			assert.deepEqual(snapshotDirectory(store.notices), noticesBefore, `${testCase.label} must not rewrite notice files`)
+			assert.deepEqual(snapshotDirectory(store.progress), progressBefore, `${testCase.label} must not change counters`)
+		}
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an escalate decision is a valid action and keeps the question and alternatives as they arrived (S7)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		const tool = resolveNoticeTool(harness)
+		const question = "¿Aplico el despliegue en producción?"
+		const alternatives = ["Sí, desplegar en producción", "No, esperar"]
+		const reason = "paso 1: hay una decisión humana pendiente, escalar"
+		const result = await tool.execute(
+			"call_esc",
+			{
+				sessionId: CHILD,
+				type: "escalate",
+				action: "escalate",
+				reason,
+				nextStep: "esperar la respuesta del humano",
+				evidence: "orchestrator_send_message al humano con la pregunta y las alternativas",
+				question,
+				alternatives,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.match(String(result.content.map((item) => item.text ?? "").join("\n")), /escalate|escalad|humano/i)
+
+		const closed = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(closed.status, "resolved")
+		assert.equal(closed.closedAtMs, NOW)
+		const decision = closed.decision as Record<string, unknown>
+		assert.equal(decision.type, "escalate")
+		assert.equal(decision.reason, reason)
+		assert.equal(decision.question, question)
+		assert.deepEqual(decision.alternatives, alternatives)
+		assert.equal(decision.evidence, "orchestrator_send_message al humano con la pregunta y las alternativas")
+		assert.equal(decision.recordedAtMs, NOW)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice closes as auto-resolved with observed evidence when its session disappears (S4)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		rmSync(file)
+		await harness.timers.tick()
+		assert.equal(existsSync(noticePath), true, "the closed notice must keep a record")
+		const closed = readNoticeLatest(noticePath) as {
+			status?: string
+			reason?: string
+			evidence?: { state?: string; minutes?: number; lastStep?: string }
+		}
+		assert.equal(closed.status, "auto-resolved")
+		assert.equal(closed.reason, "disappeared")
+		assert.equal(closed.evidence?.state, "disappeared")
+		assert.ok(Number(closed.evidence?.minutes) >= 8)
+		assert.equal(closed.evidence?.lastStep, "edit")
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S14: subdivision rule
+

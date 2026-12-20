@@ -91,6 +91,59 @@ session-monitor · avance de ada · home-dona-Proyectos-alfa · tarea «arreglar
 **Who the orchestrator is** comes from the package's own store, not from a guess: the subagent task record of a child session carries its `parentSessionId` next to the child's `sessionPath` (`lib/agents-protocol.ts:158,170`, read from `<agent home>/gentle-agents/tasks/*.json` per `lib/agents-history.ts:22-24`). A session nobody delegated has no orchestrator — the human is — so nothing is delivered for it, and only its own mark is ever painted.
 
 **How it reaches the orchestrator.** `ExtensionAPI` has no cross-session send (`dist/core/extensions/types.d.ts:1237-1466`): the one message injection is `sendMessage` into the session that owns the extension (line 1312), and `orchestrator_send_message` (`extensions/gentle-agents.ts:3367`) is a model-facing tool behind a human consent prompt (`:3433`). So the package uses the same pattern Gentle Shell uses for its own inter-session notifications: every monitor publishes records into a shared store (`<sessions root>/.gs-monitor/progress/`, `GS_MONITOR_PROGRESS_DIR`), and the monitor running inside the orchestrator session delivers the records addressed to it with `pi.sendMessage` (custom type `gs-monitor.progress`, `display: false`, no turn forced) as hidden context, so the model receives the report and the window shows no listing. Each state change is delivered once per activation. The pending-prompt announcement (S15) travels the same way (`gs-monitor.prompt`, `display: false`), so the orchestrator receives the prompt with its type, its title and its alternatives, or the one line that says the decision is the human's alone, without painting it in the window.
+### Recording the decision: the `resolveNotice` tool (S5-S7)
+
+The reminder names the exact call that closes the obligation: `resolveNotice({ sessionId: "…" })`. The package registers this tool (`extensions/session-monitor.ts`, logic in `extensions/lib/decision.ts`) so the orchestrator records what it decided and what it already ran:
+
+| Parameter | Required | What it records |
+|---|---|---|
+| `sessionId` | yes | the stuck session whose pending notice is being closed |
+| `action` | yes for `action` | the chosen action already executed: `gs-tab <persona>`, `herdr tab close <tab>`, `subagent_send_message`, `orchestrator_send_message`, another call, or `escalate` |
+| `type` | no | `action` (default) or `escalate` for a human decision |
+| `reason` | yes | why it is the best continuation; it must name the rubric step (S12) that applied |
+| `nextStep` | recommended | the concrete next step |
+| `evidence` | yes | the observed evidence of the call already executed, e.g. `gs-tab polar desde /…/worktree` |
+| `question`, `alternatives` | for `escalate` | the human question and its alternatives exactly as they arrived |
+
+A valid call closes the notice as `status: "resolved"`, keeps the original notice fields and clocks, and stores `closedAtMs` plus a `decision` object with `schema: "gs-monitor.decision/v1"`, `type`, `sessionId`, `notice`, `orchestratorSessionId`, `action`, `reason`, `nextStep`, `evidence`, `recordedAtMs` and ISO `timestamp` (and `question`/`alternatives` for `escalate`). Validation runs before any write: an empty reason, an unknown or already closed notice, an action without evidence, or a `subdivide` notice whose evidence does not name the explicit `TODO` list and `subagent_run` is rejected with `resolveNotice · error de validación: …`, and the stored notice, its counters and the progress records stay byte-for-byte intact. Once resolved, reconciliation does not reopen the notice and neither `before_agent_start` nor `turn_end` re-injects it (S8).
+
+### Rubric for the best continuation (S12)
+
+The runtime enforces that the decision exists, names an action and carries evidence; the quality of the choice is bounded by this rubric and later audit. The recorded reason must name which step applied, in priority order:
+
+1. **Pending consent or human decision → escalate.** If there is a pending consent or human decision (the six high-risk items, RDD review consent, a question without alternatives), record `type: "escalate"` with the question and alternatives as they arrived.
+2. **Blocked on a question with alternatives → answer the least-risky alternative that unblocks.** Apply the least-risky offered alternative that unblocks the session and record that action.
+3. **Idle with pending work → relaunch.** Run `gs-tab <persona>` from its worktree and record that call as the action and evidence.
+4. **Finished or obsolete → close the tab and return the pending unit.** Run `herdr tab close <tab>` and hand the pending unit to another session, recording both.
+5. **None of the above → escalate to the human.** Record `type: "escalate"` with the question and alternatives.
+
+### Escalating to the human (S7)
+
+Escalation is a valid decision, not an exemption from evidence: call `resolveNotice` with `type: "escalate"`, the `question` and the `alternatives` exactly as they arrived, plus the reason naming step 1 or 5 and the evidence of the escalation (for example the `orchestrator_send_message` call). The tool result and the stored decision show the escalation:
+
+```text
+resolveNotice · aviso de polar (01a27171-0000-7000-8000-0000000000bb) resuelto como escalate · acción: escalate
+```
+
+```json
+{
+  "status": "resolved",
+  "closedAtMs": 1765551600000,
+  "decision": {
+    "type": "escalate",
+    "sessionId": "01a27171-0000-7000-8000-0000000000bb",
+    "notice": "01a27171-0000-7000-8000-0000000000bb",
+    "action": "escalate",
+    "reason": "paso 1: consentimiento de review RDD pendiente, escalar al humano",
+    "nextStep": "esperar la decisión del humano",
+    "evidence": "orchestrator_send_message al humano con la pregunta y las alternativas",
+    "question": "¿Autorizo la revisión RDD de este cambio?",
+    "alternatives": ["Sí, autorizar", "No, cancelar"],
+    "recordedAtMs": 1765551600000,
+    "timestamp": "2025-12-12T15:00:00.000Z"
+  }
+}
+```
 
 ### Blocking prompts: announced once, answered by key
 
