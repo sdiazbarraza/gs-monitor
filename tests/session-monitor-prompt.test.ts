@@ -442,7 +442,10 @@ test("another watched session receives the announcement in its own context (S15,
 		const observer = await activate(store, second, { sessionId: PEER_SESSION_ID })
 		const delivered = observer.pi.sent.filter((entry) => entry.message.customType === PROMPT_MESSAGE_TYPE)
 		assert.equal(delivered.length, 1, `expected one delivered announcement, got ${JSON.stringify(delivered)}`)
+		assert.equal(delivered[0]?.message.display, false, "S13: the prompt announcement is hidden context")
 		const content = String(delivered[0]?.message.content)
+		// Every delivered monitor message starts with the session header, then the body.
+		assert.match(content, /^\[session-[^\]]+\]\n\n/)
 		assert.match(content, new RegExp(`prompt de ${SESSION_ID}`))
 		assert.match(content, /alternativas: 1 Hacer push a main · 2 Abrir PR · 3 Cancelar/)
 		// S21: the announcement is not painted in either session.

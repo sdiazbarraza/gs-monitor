@@ -743,7 +743,8 @@ test("delivery into another session's context is a custom message that never for
 
 		const sent = harness.pi.sent.filter((entry) => entry.message.customType === PROGRESS_MESSAGE_TYPE)
 		assert.equal(sent.length, 1)
-		assert.equal(sent[0]?.message.display, true)
+		// S13: delivered as hidden context, never painted in the orchestrator window.
+		assert.equal(sent[0]?.message.display, false)
 		const details = sent[0]?.message.details as { gsMonitor?: { sessionId?: string; orchestratorSessionId?: string } } | undefined
 		assert.equal(details?.gsMonitor?.sessionId, CHILD)
 		assert.equal(details?.gsMonitor?.orchestratorSessionId, ORCHESTRATOR)

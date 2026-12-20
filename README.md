@@ -4,7 +4,7 @@ Pi package with four independent monitors, one prompt auto-answer extension and 
 
 | Command | What it does |
 |---|---|
-| `/gs-monitor on` | Turns on all four monitors of the package, each with its own timer, status line and widget |
+| `/gs-monitor on` | Turns on all four monitors of the package, each with its own timer and its own surface: status line and widget, or session messages (`pr-monitor`, and hidden context with `display: false` for `subagent-watch`) |
 | `/gs-monitor off` | Turns them all off, cancels their timers and clears their lines |
 
 Each monitor also keeps its own command, and both entry points drive the same monitor:
@@ -47,7 +47,7 @@ Every activation refreshes once immediately, so the first lines appear as soon a
 
 - **Idempotent** — `on` twice keeps four timers, not eight; `off` twice, and `off` with nothing running, are no-ops.
 - **Isolated start-up** — a monitor that cannot start (an unreadable store, a timer that refuses) degrades to its own `no disponible` line carrying the cause, and the other three still start. The activation line says how many started: `gs-monitor activado: 3 de 4 monitores; no arrancó session-state (<causa>).`
-- **Nothing shared beyond the registry** — each monitor keeps its own timers, its own status key and its own widget; `off` clears all four.
+- **Nothing shared beyond the registry** — each monitor keeps its own timers and its own surface (status key and widget, or session messages — hidden context with `display: false` for `subagent-watch`); `off` clears all four.
 
 ## Launching a persona in a new kitty tab
 
@@ -90,7 +90,7 @@ session-monitor · avance de ada · home-dona-Proyectos-alfa · tarea «arreglar
 
 **Who the orchestrator is** comes from the package's own store, not from a guess: the subagent task record of a child session carries its `parentSessionId` next to the child's `sessionPath` (`lib/agents-protocol.ts:158,170`, read from `<agent home>/gentle-agents/tasks/*.json` per `lib/agents-history.ts:22-24`). A session nobody delegated has no orchestrator — the human is — so nothing is delivered for it, and only its own mark is ever painted.
 
-**How it reaches the orchestrator.** `ExtensionAPI` has no cross-session send (`dist/core/extensions/types.d.ts:1237-1466`): the one message injection is `sendMessage` into the session that owns the extension (line 1312), and `orchestrator_send_message` (`extensions/gentle-agents.ts:3367`) is a model-facing tool behind a human consent prompt (`:3433`). So the package uses the same pattern Gentle Shell uses for its own inter-session notifications: every monitor publishes records into a shared store (`<sessions root>/.gs-monitor/progress/`, `GS_MONITOR_PROGRESS_DIR`), and the monitor running inside the orchestrator session delivers the records addressed to it with `pi.sendMessage` (custom type `gs-monitor.progress`, `display: true`, no turn forced). Each state change is delivered once per activation. The pending-prompt announcement (S15) travels the same way (`gs-monitor.prompt`), so the orchestrator receives the prompt with its type, its title and its alternatives, or the one line that says the decision is the human's alone.
+**How it reaches the orchestrator.** `ExtensionAPI` has no cross-session send (`dist/core/extensions/types.d.ts:1237-1466`): the one message injection is `sendMessage` into the session that owns the extension (line 1312), and `orchestrator_send_message` (`extensions/gentle-agents.ts:3367`) is a model-facing tool behind a human consent prompt (`:3433`). So the package uses the same pattern Gentle Shell uses for its own inter-session notifications: every monitor publishes records into a shared store (`<sessions root>/.gs-monitor/progress/`, `GS_MONITOR_PROGRESS_DIR`), and the monitor running inside the orchestrator session delivers the records addressed to it with `pi.sendMessage` (custom type `gs-monitor.progress`, `display: false`, no turn forced) as hidden context, so the model receives the report and the window shows no listing. Each state change is delivered once per activation. The pending-prompt announcement (S15) travels the same way (`gs-monitor.prompt`, `display: false`), so the orchestrator receives the prompt with its type, its title and its alternatives, or the one line that says the decision is the human's alone, without painting it in the window.
 
 ### Blocking prompts: announced once, answered by key
 
@@ -165,9 +165,9 @@ gh pr list --json number,title,statusCheckRollup
 
 A failing check outranks a pending one, so a red pull request is never reported as merely running.
 
-## What `subagent-watch` shows
+## What `subagent-watch` delivers
 
-The monitor reads the subagent task store — `~/.gentle-shell/agent/gentle-agents/tasks/*.json` — and reports the tasks that are still `running` while nothing observable about them has changed for the stall threshold (5 minutes by default):
+The monitor reads the subagent task store — `~/.gentle-shell/agent/gentle-agents/tasks/*.json` — and delivers, as hidden session context (`customType: gs-monitor.subagent-watch`, `display: false`, S13), the tasks that are still `running` while nothing observable about them has changed for the stall threshold (5 minutes by default). Nothing is painted in the window; the model receives the report and the human sees no listing:
 
 ```text
 subagent-watch · 2 subagentes sin avance de 3 en ejecución · sin cancelar: lo decide el orquestador
@@ -177,7 +177,7 @@ mxe2q08q-3-vlc9 · restyle panel · 6 min sin avance · último paso: starting �
 ⇒ mxe2q08q-3-vlc9: subagent_send_message({task_id:"mxe2q08q-3-vlc9", message:"…", urgent:true}) y, si sigue sin avance 5 min después, subagent_cancel({task_id:"mxe2q08q-3-vlc9"}). Evidencia parcial: 0 pasos del hilo, 0 llamadas de herramienta, sin sessionPath
 ```
 
-- **Count** — `N subagentes sin avance de M en ejecución`. With nothing past the threshold the line reads `subagent-watch · M subagentes en ejecución, ninguno supera el umbral de 5 min`; with no `running` task at all it reads `subagent-watch · sin subagentes en ejecución`.
+- **Count** — `N subagentes sin avance de M en ejecución`. With nothing past the threshold the line reads `subagent-watch · M subagentes en ejecución, ninguno supera el umbral de 5 min`; with no `running` task at all it reads `subagent-watch · sin subagentes en ejecución`. The context repeats only when the report changes.
 - **Report line** — one per stopped task, longest first: the task id, its label, the whole minutes without progress, the last observed step, and where the watch saw it stop — `dentro de la llamada «X»` when the record kept an open tool call, `entre pasos` when it recorded steps that ended, and `en el lanzamiento: …` while the record is still the launch snapshot.
 - **Orchestrator line** — the exact call the orchestrator has to run, with the task id and `urgent: true`, the same threshold before `subagent_cancel`, and the partial evidence the record still holds (thread items, tool calls, `sessionPath`).
 - **Never a success** — a stopped task is reported as stopped. The header says `sin cancelar: lo decide el orquestador`, and the monitor never retries the task, never marks it done and never writes to the store.
@@ -345,7 +345,7 @@ session-monitor · no disponible: no se pudo leer el prompt de kitty: no such wi
 
 `/gs-monitor on` never lets one monitor's failure stop the others: a monitor that cannot start gets its own `no disponible` line with the cause and the rest are turned on.
 
-Nothing here throws into the conversation. `subagent-watch` degrades the same way: a missing store directory, an unreadable file or a record that is not valid JSON becomes one line, the timer keeps running, and the next refresh replaces it once the cause is gone. `gh` runs once per refresh with a timeout (5 s for `git rev-parse --show-toplevel`, 20 s for `gh pr list`) and its output is parsed defensively; the whole monitor writes neither to the repository nor to your home.
+Nothing here throws into the conversation. `subagent-watch` degrades the same way: a missing store directory, an unreadable file or a record that is not valid JSON becomes one hidden-context line, the timer keeps running, and the next refresh replaces it once the cause is gone. `gh` runs once per refresh with a timeout (5 s for `git rev-parse --show-toplevel`, 20 s for `gh pr list`) and its output is parsed defensively; the whole monitor writes neither to the repository nor to your home.
 
 ## Configuration
 
