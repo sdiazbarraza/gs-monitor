@@ -34,6 +34,19 @@
  * `parentSessionId` next to its `sessionPath` (`lib/agents-protocol.ts:158,170`). A session nobody delegated has no
  * orchestrator — the human is — so nothing is delivered for it.
  *
+ * ## Forced obligation for stuck sessions (wardog)
+ *
+ * Past the threshold a live stuck session keeps one pending notice record under `.gs-monitor/notices` (schema
+ * `gs-monitor.notice/v1`, one per session, closed by a recorded decision, as `auto-resolved` when the session
+ * advances/relaunches/disappears, or as `dead-letter` after the retry cap). Ghost sessions superseded by a newer
+ * session in the same worktree/cwd are pruned. When the session works on an issue and all its running subagents are
+ * idle or stopped, the notice orders subdivision (explicit TODO list plus `subagent_run`, S14). While a notice is
+ * addressed to this orchestrator session, `before_agent_start` re-injects the exact required action (`herdr tab
+ * close <tab>`, `gs-tab <persona>` from that worktree, `orchestrator_send_message` with the pending work, or the
+ * subdivision order) at the start of every turn, and the actionable `turn_end` boundary continues the turn with the
+ * same reminder until it is resolved or dead-letters and escalates to the human (S19). The monitor itself never
+ * closes, kills, respawns or answers anything.
+ *
  * ## The blocking prompt (S15-S20)
  *
  * `pi.on("ui_prompt_start")` is the event Pi emits when it starts waiting on a blocking prompt (kind, title;
@@ -365,6 +378,45 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		}
 	}
 
+	/**
+	 * Reconciles the notice store with the current session store before re-injecting, so a notice that resolved on
+	 * the session side is not repeated one extra turn. A scan failure is thrown so the caller reports the single
+	 * "no disponible" line and lets the turn close (S3); a sync failure is returned as a degradation line.
+	 */
+	async function refreshNoticesForTurn(own: string | undefined): Promise<string[]> {
+		const lines: string[] = []
+		const nowMs = now()
+		const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
+		let tasks: SubagentTask[] = []
+		let delegations: Map<string, Delegation>
+		try {
+			tasks = readSubagentTasks(tasksRoot)
+			delegations = delegationIndex(tasks)
+		} catch (error) {
+			delegations = new Map()
+			if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
+		}
+		await syncNotices(scan, delegations, tasks, nowMs, lines, own)
+		return lines
+	}
+
+	/** Records one delivery round and escalates any notice that exceeded its retry cap to the human (S19). */
+	function deliverPendingNotices(notices: IdleNoticeRecord[], ctx: SessionContext): IdleNoticeRecord[] {
+		const outcome = deliverNoticeRecords(noticeRoot, notices, now(), noticeMaxRetries)
+		for (const record of outcome.deadLettered) {
+			notify(ctx, formatDeadLetterEscalation(record, COMMAND), "warning")
+		}
+		return outcome.delivered
+	}
+
+	/** The pending notices addressed to this session, with the degradation lines of unreadable records. */
+	function pendingNoticesFor(own: string): { notices: IdleNoticeRecord[]; failures: string[] } {
+		const scan = readNoticeRecords(noticeRoot)
+		return {
+			notices: noticesFor(scan, own),
+			failures: scan.failures.map((failure) => `${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`),
+		}
+	}
 
 	/**
 	 * Delivers into *this* session the reports and prompt announcements addressed to it, once per state change.
@@ -522,6 +574,68 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
 		}
 	})
+
+	// Wardog: at the start of every orchestrator turn, re-inject every pending notice as an obligation. Deterministic
+	// and idempotent: the same stored notices produce the same reminder, and no notice means no injection.
+	pi.on("before_agent_start", async (_event: unknown, ctx: SessionContext) => {
+		try {
+			if (!monitor.isActive()) return undefined
+			const own = ownSessionId(ctx)
+			if (own === undefined) return undefined
+			for (const line of await refreshNoticesForTurn(own)) notify(ctx, line, "warning")
+			const pendingRead = pendingNoticesFor(own)
+			for (const line of pendingRead.failures) notify(ctx, line, "warning")
+			const notices = deliverPendingNotices(pendingRead.notices, ctx)
+			if (notices.length === 0) return undefined
+			return {
+				message: {
+					customType: NOTICE_MESSAGE_TYPE,
+					content: formatNoticeReminder(notices, COMMAND),
+					display: false,
+					details: { gsMonitor: { pendingNotices: notices.map((notice) => notice.sessionId), orchestratorSessionId: own } },
+				},
+			}
+		} catch (error) {
+			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+			return undefined
+		}
+	})
+
+	// Turn-end guard (S2): while any pending notice is addressed to this orchestrator, Pi's `turn_end` boundary
+	// continues the run with exactly one hidden re-injection. It is unconditional: the guard never skips on outcome,
+	// tool results or its own failure; a failure is reported as a "no disponible" line and lets the turn close (S3).
+	pi.on(
+		"turn_end",
+		async (
+			event:
+				| { outcome?: string; toolResults?: unknown[]; entries?: unknown[] }
+				| undefined,
+			ctx: SessionContext,
+		) => {
+			try {
+				if (!monitor.isActive()) return undefined
+				const own = ownSessionId(ctx)
+				if (own === undefined) return undefined
+				for (const line of await refreshNoticesForTurn(own)) notify(ctx, line, "warning")
+				const pendingRead = pendingNoticesFor(own)
+				for (const line of pendingRead.failures) notify(ctx, line, "warning")
+				const notices = deliverPendingNotices(pendingRead.notices, ctx)
+				if (notices.length === 0) return undefined
+				const entries = Array.isArray(event?.entries) ? [...event.entries] : []
+				entries.push({
+					type: "custom_message",
+					customType: NOTICE_MESSAGE_TYPE,
+					content: formatNoticeReminder(notices, COMMAND),
+					display: false,
+					details: { gsMonitor: { pendingNotices: notices.map((notice) => notice.sessionId), orchestratorSessionId: own } },
+				})
+				return { entries, continue: true }
+			} catch (error) {
+				notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+				return undefined
+			}
+		},
+	)
 
 	pi.on("message_start", async (event: { message?: unknown }, ctx: SessionContext) => {
 		try {
