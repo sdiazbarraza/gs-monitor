@@ -255,6 +255,8 @@ interface Store {
 		sessionPath: string
 		lastStep?: string
 		status?: string
+		lastActivityAt?: number
+		mtimeMs?: number
 	}): string
 	appendEntry(file: string, entry: unknown): void
 }
@@ -338,7 +340,7 @@ function makeStore(): Store {
 					error: null,
 					result: null,
 					lastStep: options.lastStep ?? "starting",
-					lastActivityAt: NOW - 60_000,
+					lastActivityAt: options.lastActivityAt ?? NOW - 60_000,
 					turns: 0,
 					toolCalls: 0,
 					tokens: 0,
@@ -347,6 +349,8 @@ function makeStore(): Store {
 				thread: { items: [] },
 			}
 			writeFileSync(file, JSON.stringify(record))
+			const date = new Date(options.mtimeMs ?? NOW - 60_000)
+			utimesSync(file, date, date)
 			return file
 		},
 		appendEntry(file, entry) {
@@ -889,7 +893,7 @@ test("a pending notice is re-injected on every orchestrator turn and blocks endi
 			mtimeMs: NOW - 8 * 60_000,
 		})
 		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
-		const harness = await activate(store)
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "10" } })
 
 		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
 		const first = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
@@ -1526,6 +1530,315 @@ test("a pending notice closes as auto-resolved with observed evidence when its s
 		assert.equal(closed.evidence?.lastStep, "edit")
 		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
 		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S14: subdivision rule
+
+test("a session working on an issue whose running subagents are all idle orders subdivision with TODO and subagent_run (S14)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		// Two child workers of the stuck issue session, both idle past the subagent threshold.
+		store.writeTask({
+			id: "sub-1",
+			parentSessionId: CHILD,
+			sessionPath: "/tmp/sub-1.jsonl",
+			lastActivityAt: NOW - 10 * 60_000,
+			mtimeMs: NOW - 10 * 60_000,
+		})
+		store.writeTask({
+			id: "sub-2",
+			parentSessionId: CHILD,
+			sessionPath: "/tmp/sub-2.jsonl",
+			lastActivityAt: NOW - 9 * 60_000,
+			mtimeMs: NOW - 9 * 60_000,
+		})
+		const harness = await activate(store)
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		const record = JSON.parse(readFileSync(noticePath, "utf8")) as { subdivide?: boolean }
+		assert.equal(record.subdivide, true)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string; display?: boolean } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.equal(injected?.message?.display, false)
+		assert.match(content, /subdivid/i)
+		assert.match(content, /TODO/)
+		assert.match(content, /subagent_run/)
+		assert.match(content, /issue #42/)
+		assert.equal(content.split("resolveNotice").length - 1, 1)
+
+		const tool = resolveNoticeTool(harness)
+		// Evidence of a normal relaunch is not enough while the notice demands subdivision.
+		await assert.rejects(
+			() =>
+				tool.execute(
+					"call_sub_bad",
+					{
+						sessionId: CHILD,
+						action: "gs-tab polar",
+						reason: "paso 3: está inactiva con trabajo pendiente",
+						nextStep: "relanzar polar",
+						evidence: `gs-tab polar desde ${ISSUE_WORKTREE}`,
+					},
+					undefined,
+					undefined,
+					harness.ctx,
+				),
+			(error: unknown) => {
+				assert.match(String(error instanceof Error ? error.message : error), /validaci[oó]n/i)
+				assert.match(String(error instanceof Error ? error.message : error), /subdiv|TODO|subagent_run/i)
+				return true
+			},
+		)
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "pending")
+
+		const subdivisionEvidence = "TODO: faltan tests y docs; relancé workers con subagent_run"
+		await tool.execute(
+			"call_sub_ok",
+			{
+				sessionId: CHILD,
+				action: "subagent_run",
+				reason: "paso 3: subdividir las subtareas restantes y relanzar workers",
+				nextStep: "ejecutar el listado TODO con los workers relanzados",
+				evidence: subdivisionEvidence,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		const closed = JSON.parse(readFileSync(noticePath, "utf8")) as {
+			status?: string
+			decision?: { action?: string; evidence?: string }
+		}
+		assert.equal(closed.status, "resolved")
+		assert.equal(closed.decision?.action, "subagent_run")
+		assert.equal(closed.decision?.evidence, subdivisionEvidence)
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("the subdivision rule needs every running child stopped, not just one idle child (S14)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		store.writeTask({
+			id: "sub-idle",
+			parentSessionId: CHILD,
+			sessionPath: "/tmp/sub-idle.jsonl",
+			lastActivityAt: NOW - 10 * 60_000,
+			mtimeMs: NOW - 10 * 60_000,
+		})
+		store.writeTask({
+			id: "sub-live",
+			parentSessionId: CHILD,
+			sessionPath: "/tmp/sub-live.jsonl",
+			lastActivityAt: NOW - 20_000,
+			mtimeMs: NOW - 20_000,
+		})
+		const harness = await activate(store)
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		const record = JSON.parse(readFileSync(noticePath, "utf8")) as { subdivide?: boolean }
+		assert.notEqual(record.subdivide, true, "one advancing child means the task is still being worked")
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /herdr tab close <tab>/)
+		assert.doesNotMatch(content, /subagent_run/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session with all subagents stopped but no issue in course does not order subdivision (S14)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		store.writeTask({
+			id: "sub-idle",
+			parentSessionId: CHILD,
+			sessionPath: "/tmp/sub-idle.jsonl",
+			lastActivityAt: NOW - 10 * 60_000,
+			mtimeMs: NOW - 10 * 60_000,
+		})
+		const harness = await activate(store)
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		const record = JSON.parse(readFileSync(noticePath, "utf8")) as { subdivide?: boolean }
+		assert.notEqual(record.subdivide, true, "the subdivision rule requires an issue in course")
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.match(String(injected?.message?.content ?? ""), /herdr tab close <tab>/)
+		assert.doesNotMatch(String(injected?.message?.content ?? ""), /subagent_run/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S19: ack, retry cap and dead-letter
+
+test("a notice delivered without ack dead-letters after the retry cap, stops blocking turn_end and escalates to the human with evidence (S19)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "2" } })
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const first = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.ok(first?.message?.content, "initial delivery must happen at least once")
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).deliveryAttempts, 1)
+
+		for (let retry = 1; retry <= 2; retry += 1) {
+			const ended = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0] as
+				| { continue?: boolean; entries?: unknown[] }
+				| undefined
+			assert.equal(ended?.continue, true, `retry ${retry} must still block the turn`)
+			assert.equal(ended?.entries?.length, 1)
+			assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).deliveryAttempts, 1 + retry)
+		}
+
+		const deadEnded = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(deadEnded, undefined, "exceeding the retry cap must stop blocking turn_end")
+		const dead = JSON.parse(readFileSync(noticePath, "utf8")) as {
+			status?: string
+			reason?: string
+			escalatedToHuman?: boolean
+			evidence?: { attempts?: number; state?: string; minutes?: number; lastStep?: string; issue?: number }
+		}
+		assert.equal(dead.status, "dead-letter")
+		assert.equal(dead.reason, "retry-cap")
+		assert.equal(dead.escalatedToHuman, true)
+		assert.equal(dead.evidence?.attempts, 3)
+		assert.equal(dead.evidence?.state, "stalled")
+		assert.equal(dead.evidence?.lastStep, "edit")
+		assert.ok(Number(dead.evidence?.minutes) >= 8)
+		assert.equal(dead.evidence?.issue, 42)
+
+		const escalation = harness.ui.notices.map((entry) => entry.message).find((message) => /dead-letter/i.test(message))
+		assert.ok(escalation, `expected a visible dead-letter escalation, got ${JSON.stringify(harness.ui.notices)}`)
+		assert.match(escalation, /polar/)
+		assert.match(escalation, new RegExp(CHILD))
+		assert.match(escalation, /issue #42/)
+		assert.match(escalation, /edit/)
+		assert.match(escalation, /3 intentos|intentos: 3/)
+
+		// Dead-letter cuts the loop: no reminder, no block and no recreated pending notice.
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+		await harness.timers.tick()
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "dead-letter")
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a resolved notice is acknowledged before the retry cap and never dead-letters (S19)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "1" } })
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.ok((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0])
+		const tool = resolveNoticeTool(harness)
+		await tool.execute(
+			"call_ack",
+			{
+				sessionId: CHILD,
+				action: "gs-tab polar",
+				reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+				nextStep: "relanzar polar",
+				evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "resolved")
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		await harness.timers.tick()
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "resolved")
+		assert.ok(!harness.ui.notices.some((entry) => /dead-letter/i.test(entry.message)))
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}

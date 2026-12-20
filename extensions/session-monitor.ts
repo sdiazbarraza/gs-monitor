@@ -37,12 +37,15 @@
  * ## Forced obligation for stuck sessions (wardog)
  *
  * Past the threshold a live stuck session keeps one pending notice record under `.gs-monitor/notices` (schema
- * `gs-monitor.notice/v1`, one per session, cleared only when the session advances, is relaunched or disappears).
- * Ghost sessions superseded by a newer session in the same worktree/cwd are pruned. While a notice is addressed to
- * this orchestrator session, `before_agent_start` re-injects the exact required action (`herdr tab close <tab>`,
- * `gs-tab <persona>` from that worktree, `orchestrator_send_message` with the pending work) at the start of every
- * turn, and the actionable `turn_end` boundary continues the turn with the same reminder until it is resolved. The
- * monitor itself never closes, kills, respawns or answers anything.
+ * `gs-monitor.notice/v1`, one per session, closed by a recorded decision, as `auto-resolved` when the session
+ * advances/relaunches/disappears, or as `dead-letter` after the retry cap). Ghost sessions superseded by a newer
+ * session in the same worktree/cwd are pruned. When the session works on an issue and all its running subagents are
+ * idle or stopped, the notice orders subdivision (explicit TODO list plus `subagent_run`, S14). While a notice is
+ * addressed to this orchestrator session, `before_agent_start` re-injects the exact required action (`herdr tab
+ * close <tab>`, `gs-tab <persona>` from that worktree, `orchestrator_send_message` with the pending work, or the
+ * subdivision order) at the start of every turn, and the actionable `turn_end` boundary continues the turn with the
+ * same reminder until it is resolved or dead-letters and escalates to the human (S19). The monitor itself never
+ * closes, kills, respawns or answers anything.
  *
  * ## The blocking prompt (S15-S20)
  *
@@ -82,9 +85,13 @@ import {
 } from "./lib/monitor.ts"
 import {
 	collectNoticeEvidence,
+	deliverNoticeRecords,
+	formatDeadLetterEscalation,
 	formatNoticeReminder,
+	issueNumberOf,
 	NOTICE_MESSAGE_TYPE,
 	noticesFor,
+	readNoticeMaxRetries,
 	readNoticeRecords,
 	resolveNoticeRoot,
 	syncNoticeRecords,
@@ -136,7 +143,14 @@ import {
 	type SessionStateScan,
 } from "./lib/session-state.ts"
 import { resolveSessionsRoot } from "./lib/sessions.ts"
-import { readSubagentTasks, resolveSubagentTasksRoot } from "./lib/subagent-tasks.ts"
+import {
+	readSubagentTasks,
+	resolveSubagentTasksRoot,
+	SUBAGENT_STALL_ENV,
+	SUBAGENT_STALL_MS,
+	watchSubagentTasks,
+	type SubagentTask,
+} from "./lib/subagent-tasks.ts"
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
@@ -207,6 +221,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const sleep = deps.sleep ?? defaultSleep
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSION_STATE_INTERVAL_MS)
 	const thresholdMs = readIntervalMs(env, SESSION_STATE_STALL_ENV, SESSION_STATE_STALL_MS)
+	const subagentThresholdMs = readIntervalMs(env, SUBAGENT_STALL_ENV, SUBAGENT_STALL_MS)
+	const noticeMaxRetries = readNoticeMaxRetries(env)
 	const registry = deps.registry ?? monitorRegistry
 	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
 	const promptRoot = resolvePromptWatchRoot({ env, sessionsRoot })
@@ -237,9 +253,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			}
 
 			// The orchestrator of each delegated session, so the report can be addressed (S22).
+			let tasks: SubagentTask[] = []
 			let delegations: Map<string, Delegation>
 			try {
-				delegations = delegationIndex(readSubagentTasks(tasksRoot))
+				tasks = readSubagentTasks(tasksRoot)
+				delegations = delegationIndex(tasks)
 			} catch (error) {
 				// A store that was never created only means no session was delegated; anything else is reported.
 				delegations = new Map()
@@ -276,7 +294,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
-			await syncNotices(scan, delegations, nowMs, lines)
+			await syncNotices(scan, delegations, tasks, nowMs, lines)
 
 			for (const failure of scan.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
 
@@ -298,6 +316,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	async function syncNotices(
 		scan: SessionStateScan,
 		delegations: Map<string, Delegation>,
+		tasks: readonly SubagentTask[],
 		nowMs: number,
 		lines: string[],
 	): Promise<void> {
@@ -307,7 +326,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const delegation = delegationOf(session, delegations)
 			const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
 			if (orchestratorSessionId === undefined) continue
-			candidates.push({ session, orchestratorSessionId })
+			const subdivide = subdivideRuleApplies(session, tasks, nowMs, subagentThresholdMs)
+			candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
 		}
 		try {
 			const synced = await syncNoticeRecords(noticeRoot, candidates, scan.sessions, nowMs, (session) =>
@@ -328,15 +348,26 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		const lines: string[] = []
 		const nowMs = now()
 		const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
+		let tasks: SubagentTask[] = []
 		let delegations: Map<string, Delegation>
 		try {
-			delegations = delegationIndex(readSubagentTasks(tasksRoot))
+			tasks = readSubagentTasks(tasksRoot)
+			delegations = delegationIndex(tasks)
 		} catch (error) {
 			delegations = new Map()
 			if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
 		}
-		await syncNotices(scan, delegations, nowMs, lines)
+		await syncNotices(scan, delegations, tasks, nowMs, lines)
 		return lines
+	}
+
+	/** Records one delivery round and escalates any notice that exceeded its retry cap to the human (S19). */
+	function deliverPendingNotices(notices: IdleNoticeRecord[], ctx: SessionContext): IdleNoticeRecord[] {
+		const outcome = deliverNoticeRecords(noticeRoot, notices, now(), noticeMaxRetries)
+		for (const record of outcome.deadLettered) {
+			notify(ctx, formatDeadLetterEscalation(record, COMMAND), "warning")
+		}
+		return outcome.delivered
 	}
 
 	/** The pending notices addressed to this session, with the degradation lines of unreadable records. */
@@ -591,7 +622,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			for (const line of await refreshNoticesForTurn()) notify(ctx, line, "warning")
 			const pendingRead = pendingNoticesFor(own)
 			for (const line of pendingRead.failures) notify(ctx, line, "warning")
-			const notices = pendingRead.notices
+			const notices = deliverPendingNotices(pendingRead.notices, ctx)
 			if (notices.length === 0) return undefined
 			return {
 				message: {
@@ -625,7 +656,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				for (const line of await refreshNoticesForTurn()) notify(ctx, line, "warning")
 				const pendingRead = pendingNoticesFor(own)
 				for (const line of pendingRead.failures) notify(ctx, line, "warning")
-				const notices = pendingRead.notices
+				const notices = deliverPendingNotices(pendingRead.notices, ctx)
 				if (notices.length === 0) return undefined
 				const entries = Array.isArray(event?.entries) ? [...event.entries] : []
 				entries.push({
@@ -705,7 +736,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Entrega al orquestador el reporte de avance de cada sesión (tarea, último paso y si espera una decisión, una vez por cambio de estado), mantiene un aviso PENDIENTE por cada sesión detenida pasada el umbral —con persona, sesión, worktree, tab, minutos, último paso, número de issue del worktree, rama, último commit, cantidad de cambios sin commitear y la última línea del asistente, acotado y con no disponible si una lectura falla— y lo re-inyecta al orquestador en cada turno (y al intentar cerrar el turno) con la acción obligatoria —herdr tab close <tab>, gs-tab <persona> desde su worktree, orchestrator_send_message con el trabajo pendiente— hasta que la sesión avanza o se relanza, y aplica por teclado (herdr, kitty, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
+			"Entrega al orquestador el reporte de avance de cada sesión (tarea, último paso y si espera una decisión, una vez por cambio de estado), mantiene un aviso PENDIENTE por cada sesión detenida pasada el umbral —con persona, sesión, worktree, tab, minutos, último paso, número de issue del worktree, rama, último commit, cantidad de cambios sin commitear y la última línea del asistente, acotado y con no disponible si una lectura falla— y lo re-inyecta al orquestador en cada turno (y al intentar cerrar el turno) con la acción obligatoria —herdr tab close <tab>, gs-tab <persona> desde su worktree, orchestrator_send_message con el trabajo pendiente, o subdividir con listado TODO y subagent_run cuando trabaja en una issue con todos sus subagentes en idle o detenidos— hasta que la sesión avanza, se relanza, se resuelve o pasa el tope de reintentos y escala al humano en dead-letter, y aplica por teclado (herdr, kitty, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
@@ -741,6 +772,23 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 }
 
 export default sessionMonitor
+
+/**
+ * S14: a session working on an issue whose running subagents are all idle or stopped must subdivide. The issue comes
+ * from the worktree/cwd path, and every running child task read from the subagent store must be past its threshold.
+ */
+function subdivideRuleApplies(
+	session: SessionState,
+	tasks: readonly SubagentTask[],
+	nowMs: number,
+	thresholdMs: number,
+): boolean {
+	if ((issueNumberOf(session.worktree) ?? issueNumberOf(session.cwd)) === undefined) return false
+	const children = tasks.filter((task) => task.parentSessionId === session.sessionId)
+	const watches = watchSubagentTasks(children, { nowMs, thresholdMs })
+	if (watches.length === 0) return false
+	return watches.every((watch) => watch.phase !== "advancing")
+}
 
 /** A missing store is not a failure: a machine with no delegated session simply has no delegation record. */
 function isMissing(error: unknown): boolean {

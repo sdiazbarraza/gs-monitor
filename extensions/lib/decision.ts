@@ -106,6 +106,13 @@ export function resolveNoticeDecision(
 			`aviso desconocido: no hay un aviso pendiente para la sesión «${params.sessionId}»`,
 		)
 	}
+	// S14: a notice created for an issue whose subagents are all stopped only closes with subdivision evidence:
+	// the explicit TODO list of remaining subtasks and the workers relaunched with subagent_run.
+	if (notice.subdivide === true && !hasSubdivisionEvidence(params.evidence)) {
+		throw new NoticeDecisionValidationError(
+			"el aviso exige subdividir: la evidencia debe nombrar el listado TODO explícito de las subtareas restantes y los workers relanzados con subagent_run",
+		)
+	}
 	const decision: Record<string, unknown> = {
 		schema: DECISION_RECORD_SCHEMA,
 		type: params.type,
@@ -182,6 +189,11 @@ function normalizeDecision(rawParams: unknown): NormalizedDecision {
 		return { sessionId, type: "escalate", action, reason, nextStep, evidence, question, alternatives }
 	}
 	return { sessionId, type, action, reason, nextStep, evidence }
+}
+
+/** Evidence proves both halves of S14: an explicit TODO list and workers relaunched with subagent_run. */
+function hasSubdivisionEvidence(evidence: string): boolean {
+	return /\bTODO\b/.test(evidence) && /\bsubagent_run\b/.test(evidence)
 }
 
 function trimmedString(value: unknown): string | undefined {
