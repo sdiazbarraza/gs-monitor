@@ -1733,3 +1733,379 @@ test("a session with all subagents stopped but no issue in course does not order
 
 // ---------------------------------------------------------------- S19: ack, retry cap and dead-letter
 
+test("a session lease heartbeats, expires and stops an expired session from being live (S15)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const orchestrator = await activate(store, { extraEnv: { GS_MONITOR_LEASE_TTL_MS: "60000" } })
+		const leaseFile = join(store.notices, ".leases", `${CHILD}.json`)
+		assert.equal(existsSync(leaseFile), true, "the monitor must lease every observed session")
+		const initial = JSON.parse(readFileSync(leaseFile, "utf8")) as { heartbeatAtMs?: number; ttlMs?: number }
+		assert.equal(initial.heartbeatAtMs, NOW)
+		assert.equal(initial.ttlMs, 60_000)
+
+		// The session's own active monitor renews the heartbeat.
+		const child = await activate(store, {
+			sessionId: CHILD,
+			file,
+			extraEnv: { GS_MONITOR_LEASE_TTL_MS: "60000" },
+		})
+		child.clock.now = NOW + 30_000
+		await child.timers.tick()
+		const renewed = JSON.parse(readFileSync(leaseFile, "utf8")) as { heartbeatAtMs?: number }
+		assert.equal(renewed.heartbeatAtMs, NOW + 30_000)
+
+		// A session whose existing lease is already expired is not live and gets no pending notice.
+		const staleId = "01a27171-0000-7000-8000-0000000000dd"
+		store.writeSession({
+			sessionId: staleId,
+			persona: "ada",
+			cwd: KORU_CWD,
+			mtimeMs: NOW - 120_000,
+		})
+		writeFileSync(
+			join(store.notices, ".leases", `${staleId}.json`),
+			JSON.stringify({
+				schema: "gs-monitor.session-lease/v1",
+				sessionId: staleId,
+				heartbeatAtMs: NOW - 100_000,
+				ttlMs: 60_000,
+				expiresAtMs: NOW - 40_000,
+			}),
+		)
+		await orchestrator.timers.tick()
+		assert.equal(
+			existsSync(join(store.notices, `${staleId}.jsonl`)),
+			false,
+			"an expired lease must not be revived by observing the file alone",
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an expired lease of a newer session produces no phantom relaunch closure (S15)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_LEASE_TTL_MS: "60000" } })
+		const noticePath = join(store.notices, `${CHILD}.jsonl`)
+		assert.equal(existsSync(noticePath), true)
+
+		// A newer session exists in the same worktree, but its lease expired and the file did not move since: it is dead.
+		const newFile = store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 120_000,
+		})
+		store.writeTask({ id: "t2", parentSessionId: ORCHESTRATOR, sessionPath: newFile })
+		writeFileSync(
+			join(store.notices, ".leases", `${NEW_CHILD}.json`),
+			JSON.stringify({
+				schema: "gs-monitor.session-lease/v1",
+				sessionId: NEW_CHILD,
+				heartbeatAtMs: NOW - 100_000,
+				ttlMs: 60_000,
+				expiresAtMs: NOW - 40_000,
+			}),
+		)
+		await harness.timers.tick()
+
+		const lines = readFileSync(noticePath, "utf8").trim().split("\n")
+		const latest = JSON.parse(lines.at(-1) ?? "{}") as { status?: string; reason?: string }
+		assert.equal(latest.status, "pending", "the old notice must not close as a phantom relaunch")
+		assert.notEqual(latest.reason, "relaunched")
+		assert.equal(
+			existsSync(join(store.notices, `${NEW_CHILD}.jsonl`)),
+			false,
+			"an expired newer session must not get a notice of its own",
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a stale reconciliation cannot republish a notice already closed by a decision (S16)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		await activate(store)
+		const idle = await import("../extensions/lib/idle-notice.ts")
+		const decision = await import("../extensions/lib/decision.ts")
+		const state = await import("../extensions/lib/session-state.ts")
+		const scan = state.createSessionStateReader().scan(store.sessions, { nowMs: NOW + 1000, thresholdMs: 300_000 })
+		const session = scan.sessions.find((entry) => entry.sessionId === CHILD)
+		assert.ok(session, "expected the stuck session in the scan")
+		let release: () => void = () => {}
+		const gate = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		const syncing = idle.syncNoticeRecords(
+			store.notices,
+			[{ session, orchestratorSessionId: ORCHESTRATOR }],
+			scan.sessions,
+			NOW + 1000,
+			async () => {
+				await gate
+				return { branch: "stale-branch" }
+			},
+		)
+		await Promise.resolve()
+		await Promise.resolve()
+		decision.resolveNoticeDecision(
+			store.notices,
+			{
+				sessionId: CHILD,
+				action: "gs-tab polar",
+				reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+				nextStep: "relanzar polar",
+				evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+			},
+			{ nowMs: NOW + 1500, orchestratorSessionId: ORCHESTRATOR },
+		)
+		release()
+		await syncing
+		assert.equal(
+			idle.readNoticeRecords(store.notices).records.length,
+			0,
+			"the stale reconciliation must not reopen the resolved notice",
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("one writer fences the notice store and rejects a stale fencing token (S16)", async () => {
+	const store = makeStore()
+	try {
+		const idle = (await import("../extensions/lib/idle-notice.ts")) as Record<string, unknown>
+		assert.equal(typeof idle.acquireNoticeWriter, "function", "expected the writer lease API")
+		const acquire = idle.acquireNoticeWriter as (
+			root: string,
+			owner: string,
+			nowMs: number,
+			ttlMs: number,
+		) => { ownerId: string; fencingToken: number } | undefined
+		const verify = idle.verifyNoticeWriter as (
+			root: string,
+			writer: { ownerId: string; fencingToken: number },
+			nowMs: number,
+		) => boolean
+		const first = acquire(store.notices, "writer-a", NOW, 1000)
+		assert.ok(first, "the first writer acquires the store lease")
+		assert.equal(acquire(store.notices, "writer-b", NOW + 100, 1000), undefined, "a second writer is fenced out")
+		const takeover = acquire(store.notices, "writer-b", NOW + 2000, 1000)
+		assert.ok(takeover, "an expired writer lease may be taken over")
+		assert.ok(takeover.fencingToken > first.fencingToken)
+		assert.equal(verify(store.notices, first, NOW + 2001), false, "the stale fencing token is rejected")
+		assert.equal(verify(store.notices, takeover, NOW + 2001), true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("notice logs are append-only per session, compacted and bounded (S18)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		await activate(store)
+		const idle = await import("../extensions/lib/idle-notice.ts")
+		const logPath = join(store.notices, `${CHILD}.jsonl`)
+		assert.equal(existsSync(logPath), true, "one log per stuck session")
+		const record = idle.readNoticeRecords(store.notices).records[0]
+		assert.ok(record)
+		const initialLine = readFileSync(logPath, "utf8").trim().split("\n")[0]
+
+		// An update appends a line instead of rewriting the previous entry.
+		assert.equal(idle.publishNoticeRecord(store.notices, { ...record, minutes: record.minutes + 1 }), true)
+		const afterAppend = readFileSync(logPath, "utf8").trim().split("\n")
+		assert.equal(afterAppend.length, 2)
+		assert.equal(afterAppend[0], initialLine)
+		assert.equal(JSON.parse(afterAppend.at(-1) ?? "{}").minutes, record.minutes + 1)
+
+		// Many updates stay bounded through compaction and keep the latest state valid.
+		for (let index = 0; index < 40; index += 1) {
+			idle.publishNoticeRecord(store.notices, { ...record, minutes: record.minutes + 2 + index })
+		}
+		const compacted = readFileSync(logPath, "utf8").trim().split("\n")
+		const max = Number((idle as Record<string, unknown>).NOTICE_LOG_MAX_ENTRIES ?? 0)
+		assert.ok(max > 0, "the log bound must be declared")
+		assert.ok(compacted.length <= max, `log grew past its bound: ${compacted.length} > ${max}`)
+		const latest = JSON.parse(compacted.at(-1) ?? "{}") as { minutes?: number; revision?: number }
+		assert.equal(latest.minutes, record.minutes + 41)
+		for (const line of compacted) JSON.parse(line)
+		assert.ok(Number(latest.revision) > 1, "revisions keep growing across compaction for compare-and-swap")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("notice writes are crash-consistent through a temporary file, fsync and atomic rename (S17)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const tool = resolveNoticeTool(harness)
+		await tool.execute(
+			"call_atomic",
+			{
+				sessionId: CHILD,
+				action: "gs-tab polar",
+				reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+				nextStep: "relanzar polar",
+				evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		const logPath = join(store.notices, `${CHILD}.jsonl`)
+		for (const line of readFileSync(logPath, "utf8").trim().split("\n")) JSON.parse(line)
+		const leftovers: string[] = []
+		const walk = (dir: string): void => {
+			for (const entry of readdirSync(dir, { withFileTypes: true })) {
+				if (entry.isDirectory()) walk(join(dir, entry.name))
+				else if (/\.tmp|^\..*tmp/i.test(entry.name)) leftovers.push(join(dir, entry.name))
+			}
+		}
+		walk(store.notices)
+		assert.deepEqual(leftovers, [], "no temporary file may remain after an atomic write")
+
+		const idle = (await import("../extensions/lib/idle-notice.ts")) as Record<string, unknown>
+		assert.equal(typeof idle.writeFileAtomicSync, "function", "expected the atomic writer")
+		const writeAtomic = idle.writeFileAtomicSync as (target: string, content: string, mode?: number) => void
+		const target = join(store.base, "atomic-target.txt")
+		writeAtomic(target, "primera linea\n", 0o600)
+		writeAtomic(target, "contenido completo\n", 0o600)
+		assert.equal(readFileSync(target, "utf8"), "contenido completo\n")
+		assert.ok(!readdirSync(store.base).some((name) => /\.tmp/i.test(name)))
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("git evidence is cached in memory per session and worktree with a documented TTL (S20)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_GIT_CACHE_TTL_MS: "60000" },
+			exec: (calls) => gitExec(calls, { branch: "feature/issue-42", commit: "c1", status: " M a\n" }),
+		})
+		const gitCalls = (): number => harness.calls.filter((call) => call.command === "git").length
+		assert.equal(gitCalls(), 3, "the first notice reads rev-parse, log and status once")
+
+		// Turns and ticks inside the TTL reuse the in-memory cache: no new subprocesses.
+		await harness.pi.emit(
+			"before_agent_start",
+			{ type: "before_agent_start", messageType: "user", prompt: "hola" },
+			harness.ctx,
+		)
+		harness.clock.now = NOW + 30_000
+		await harness.timers.tick()
+		assert.equal(gitCalls(), 3, "git evidence inside the TTL must not run git again")
+
+		// After the TTL the cache expires and reads the worktree again.
+		harness.clock.now = NOW + 61_000
+		await harness.timers.tick()
+		assert.equal(gitCalls(), 6, "git evidence must refresh after its TTL")
+
+		// The cache lives in memory, never on disk or in a shared store.
+		assert.deepEqual(
+			readdirSync(store.base).filter((name) => /git|cache|evidence|engram/i.test(name)),
+			[],
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("failed git evidence degrades to no disponible with its cause and stays cached in memory (S20)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_GIT_CACHE_TTL_MS: "60000" },
+			exec: (calls) =>
+				async (command, args, options): Promise<ExecResult> => {
+					calls.push({ command, args: [...args], timeoutMs: options?.timeoutMs, cwd: options?.cwd })
+					return {
+						status: 1,
+						stdout: "",
+						stderr: "fatal: not a git repository",
+						error: { message: "fatal: not a git repository" },
+					}
+				},
+		})
+		const injected = (await harness.pi.emit(
+			"before_agent_start",
+			{ type: "before_agent_start", messageType: "user", prompt: "hola" },
+			harness.ctx,
+		))[0] as { message?: { content?: string } } | undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /rama no disponible/)
+		assert.match(content, /no disponible.*fatal: not a git repository/)
+		const gitCalls = (): number => harness.calls.filter((call) => call.command === "git").length
+		assert.equal(gitCalls(), 3)
+		await harness.timers.tick()
+		assert.equal(gitCalls(), 3, "a failed read is cached too and does not spawn git every turn")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S25: legacy .json notice migration
+

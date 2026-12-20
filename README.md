@@ -414,6 +414,10 @@ Nothing here throws into the conversation. `subagent-watch` degrades the same wa
 | `GS_MONITOR_SESSION_STATE_STALL_MS` | `300000` (5 min) | How long a session may stay unchanged before `session-state` reports it as `en idle` instead of `avanzando` |
 | `GS_MONITOR_PROMPTS_DIR` | `<sessions root>/.gs-monitor/prompts` | Where the pending-prompt announcements are written and read |
 | `GS_MONITOR_PROGRESS_DIR` | `<sessions root>/.gs-monitor/progress` | Where the progress reports of the delegated sessions are written and read |
+| `GS_MONITOR_NOTICES_DIR` | `<sessions root>/.gs-monitor/notices` | Where the pending notices of stuck sessions are written and read |
+| `GS_MONITOR_NOTICE_MAX_RETRIES` | `3` | Retries after the initial delivery before a notice dead-letters and escalates to the human |
+| `GS_MONITOR_LEASE_TTL_MS` | `90000` (90 s) | TTL of a session liveness lease; a heartbeat not renewed within it stops being live |
+| `GS_MONITOR_GIT_CACHE_TTL_MS` | `60000` (60 s) | In-memory TTL of the per-session/worktree git evidence cache |
 
 A value that is not a positive number is ignored and the default applies.
 
