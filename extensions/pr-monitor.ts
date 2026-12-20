@@ -25,6 +25,9 @@ import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
 
 export const COMMAND = "pr-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_PR_INTERVAL_MS"
+export const MESSAGE_TYPE = "gs-monitor.pr-monitor"
+/** First line of every announcement, the same shape as the runtime notices. */
+export const HEADER = `[${COMMAND}]`
 
 export interface PrMonitorDeps {
 	env?: MonitorEnv
@@ -40,11 +43,22 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, PR_INTERVAL_MS)
 	const registry = deps.registry ?? monitorRegistry
 
+	// The last text announced; a refresh that repeats it sends nothing.
+	let announced: string | undefined
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
 		intervalMs,
 		timers: deps.timers,
 		refresh: async (ctx) => loadPullRequests({ cwd: ctx.cwd, exec, command: COMMAND }),
+		deliver: (_ctx, lines) => {
+			const text = lines.join("\n")
+			if (text === announced) return
+			pi.sendMessage(
+				{ customType: MESSAGE_TYPE, content: `${HEADER}\n\n${text}`, display: true },
+				{ deliverAs: "steer" },
+			)
+			announced = text
+		},
 	})
 
 	// One code path per monitor: `/pr-monitor` and `/gs-monitor` drive this same pair.
