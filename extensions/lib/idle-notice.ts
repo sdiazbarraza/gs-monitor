@@ -62,6 +62,8 @@ export const NOTICE_DIR_ENV = "GS_MONITOR_NOTICES_DIR"
 
 const LOG_SUFFIX = ".jsonl"
 const LEASE_SUFFIX = ".json"
+const LEGACY_NOTICE_SUFFIX = ".json"
+const WRITER_FILE = ".writer.json"
 
 /** Bound on each read-only git command used to enrich a notice. */
 export const NOTICE_GIT_TIMEOUT_MS = 3_000
@@ -313,7 +315,7 @@ export async function syncNoticeRecords(
 			cleared: 0,
 		}
 	}
-	const store = readStoredRecords(root)
+	const store = readStoredRecords(root, { writer, nowMs })
 	const failures = [...store.failures]
 	const pending = store.all.filter((record): record is IdleNoticeRecord => record.status === "pending")
 	// S8/S19: once a valid decision closed a notice as `resolved`, or the retry cap dead-lettered it, the same
@@ -500,7 +502,10 @@ export function readNoticeRecords(root: string): NoticeRecordScan {
 }
 
 /** Reads every latest record, pending and closed, so reconciliation never reopens a resolved obligation. */
-function readStoredRecords(root: string): { all: StoredNoticeRecord[]; failures: NoticeRecordFailure[] } {
+function readStoredRecords(
+	root: string,
+	options: { writer?: NoticeWriterLease; nowMs?: number } = {},
+): { all: StoredNoticeRecord[]; failures: NoticeRecordFailure[] } {
 	const failures: NoticeRecordFailure[] = []
 	let names: string[]
 	try {
@@ -509,21 +514,73 @@ function readStoredRecords(root: string): { all: StoredNoticeRecord[]; failures:
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { all: [], failures }
 		throw error
 	}
+	const sorted = names.slice().sort()
 	const all: StoredNoticeRecord[] = []
-	for (const name of names.filter((entry) => entry.endsWith(LOG_SUFFIX)).sort()) {
+	const seenLogs = new Set<string>()
+	for (const name of sorted.filter((entry) => entry.endsWith(LOG_SUFFIX))) {
+		const file = join(root, name)
 		try {
-			const entries = loadNoticeLog(join(root, name))
+			const entries = loadNoticeLog(file)
 			const latest = entries.at(-1)
 			if (latest === undefined) {
 				failures.push({ scope: name, cause: "el aviso pendiente no se puede leer" })
 				continue
 			}
 			all.push(latest)
+			seenLogs.add(file)
 		} catch {
 			failures.push({ scope: name, cause: "el aviso pendiente no se puede leer" })
+			seenLogs.add(file)
 		}
 	}
+	// S25: legacy `<session id>.json` records are read and migrated into the append-only session log. Once a
+	// session log exists it is authoritative; an unreadable legacy file degrades with its cause and is never deleted.
+	for (const name of sorted.filter((entry) => entry.endsWith(LEGACY_NOTICE_SUFFIX) && entry !== WRITER_FILE)) {
+		let record: StoredNoticeRecord
+		try {
+			const parsed = JSON.parse(readFileSync(join(root, name), "utf8")) as unknown
+			if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("entrada ilegible")
+			const parsedRecord = parseStoredRecord(parsed as Record<string, unknown>)
+			if (parsedRecord === undefined) throw new Error("entrada ilegible")
+			record = parsedRecord
+		} catch {
+			failures.push({ scope: name, cause: "el aviso legacy no se puede leer" })
+			continue
+		}
+		const target = noticePath(root, record.sessionId)
+		if (seenLogs.has(target) || existsSync(target)) continue
+		const migrated = migrateLegacyNotice(root, name, record, options, failures)
+		all.push(migrated)
+		seenLogs.add(target)
+	}
 	return { all, failures }
+}
+
+/** Appends a legacy `.json` record as the first entry of its session log, keeping pending state and counters (S25). */
+function migrateLegacyNotice(
+	root: string,
+	legacyName: string,
+	record: StoredNoticeRecord,
+	options: { writer?: NoticeWriterLease; nowMs?: number },
+	failures: NoticeRecordFailure[],
+): StoredNoticeRecord {
+	try {
+		const writer = options.writer ?? acquireMonitorNoticeWriter(root, options.nowMs ?? Date.now())
+		if (writer === undefined) {
+			failures.push({ scope: legacyName, cause: "otro escritor mantiene el almacén de avisos" })
+			return record
+		}
+		const written = appendNoticeEntry(root, record, {
+			expectedRevision: 0,
+			writer,
+			nowMs: options.nowMs ?? writer.heartbeatAtMs,
+		})
+		if (!written) return latestStoredRecord(noticePath(root, record.sessionId)) ?? record
+		return { ...record, revision: 1 }
+	} catch (error) {
+		failures.push({ scope: legacyName, cause: causeOf(error) })
+		return record
+	}
 }
 
 interface CachedNoticeLog {
