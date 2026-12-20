@@ -64,6 +64,29 @@ import {
 	type MonitorContext,
 	type MonitorTimers,
 } from "./lib/monitor.ts"
+import {
+	collectNoticeEvidence,
+	createGitEvidenceCache,
+	deliverNoticeRecords,
+	formatDeadLetterEscalation,
+	formatNoticeReminder,
+	heartbeatSessionLease,
+	isLeaseLive,
+	issueNumberOf,
+	NOTICE_GIT_CACHE_TTL_ENV,
+	NOTICE_GIT_CACHE_TTL_MS,
+	NOTICE_LEASE_TTL_ENV,
+	NOTICE_LEASE_TTL_MS,
+	NOTICE_MESSAGE_TYPE,
+	noticesFor,
+	readNoticeMaxRetries,
+	readNoticeRecords,
+	readSessionLeases,
+	resolveNoticeRoot,
+	syncNoticeRecords,
+	type IdleNoticeRecord,
+	type NoticeCandidate,
+} from "./lib/idle-notice.ts"
 import { resolvePromptTransport, selectAlternative } from "./lib/prompt-keys.ts"
 import {
 	alternativesText,
@@ -109,7 +132,14 @@ import {
 	type SessionStateScan,
 } from "./lib/session-state.ts"
 import { resolveSessionsRoot } from "./lib/sessions.ts"
-import { readSubagentTasks, resolveSubagentTasksRoot } from "./lib/subagent-tasks.ts"
+import {
+	readSubagentTasks,
+	resolveSubagentTasksRoot,
+	SUBAGENT_STALL_ENV,
+	SUBAGENT_STALL_MS,
+	watchSubagentTasks,
+	type SubagentTask,
+} from "./lib/subagent-tasks.ts"
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
@@ -180,11 +210,19 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const sleep = deps.sleep ?? defaultSleep
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSION_STATE_INTERVAL_MS)
 	const thresholdMs = readIntervalMs(env, SESSION_STATE_STALL_ENV, SESSION_STATE_STALL_MS)
+	const subagentThresholdMs = readIntervalMs(env, SUBAGENT_STALL_ENV, SUBAGENT_STALL_MS)
+	const noticeMaxRetries = readNoticeMaxRetries(env)
 	const registry = deps.registry ?? monitorRegistry
 	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
 	const promptRoot = resolvePromptWatchRoot({ env, sessionsRoot })
 	const progressRoot = resolveProgressRoot({ env, sessionsRoot })
+	const noticeRoot = resolveNoticeRoot({ env, sessionsRoot })
 	const tasksRoot = resolveSubagentTasksRoot({ env, homeDir: env.HOME })
+	const leaseTtlMs = readIntervalMs(env, NOTICE_LEASE_TTL_ENV, NOTICE_LEASE_TTL_MS)
+	// S20: git evidence cache lives in this process's memory only, keyed by session and worktree.
+	const gitEvidenceCache = createGitEvidenceCache(readIntervalMs(env, NOTICE_GIT_CACHE_TTL_ENV, NOTICE_GIT_CACHE_TTL_MS))
+	/** Last activity observed per session, so lease heartbeats renew only on a real heartbeat/change (S15). */
+	const observedActivity = new Map<string, number>()
 	// One reader per activation: a session file is parsed again only when it changed.
 	const reader = createSessionStateReader()
 	/** The prompt of this session that is open right now, announced once (S15). */
@@ -209,9 +247,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			}
 
 			// The orchestrator of each delegated session, so the report can be addressed (S22).
+			let tasks: SubagentTask[] = []
 			let delegations: Map<string, Delegation>
 			try {
-				delegations = delegationIndex(readSubagentTasks(tasksRoot))
+				tasks = readSubagentTasks(tasksRoot)
+				delegations = delegationIndex(tasks)
 			} catch (error) {
 				// A store that was never created only means no session was delegated; anything else is reported.
 				delegations = new Map()
@@ -248,10 +288,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
+			const own = ownSessionId(ctx as SessionContext)
+			await syncNotices(scan, delegations, tasks, nowMs, lines, own)
 
 			for (const failure of scan.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
 
-			const own = ownSessionId(ctx)
 			if (own !== undefined) {
 				try {
 					lines.push(...deliverToOrchestrator(own))
@@ -264,6 +305,66 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			return pending === undefined ? lines : [pendingMarkLine(pending, COMMAND), ...lines]
 		},
 	})
+
+	/** Renews the lease heartbeats this monitor owns and those of sessions that moved (S15). */
+	function touchObservedLeases(scan: SessionStateScan, own: string | undefined, nowMs: number, lines: string[]): void {
+		try {
+			const leases = readSessionLeases(noticeRoot)
+			for (const session of scan.sessions) {
+				const id = session.sessionId
+				const lease = leases.get(id)
+				const previous = observedActivity.get(id)
+				const activityChanged = previous !== undefined && previous !== session.lastActivityMs
+				const expired = lease !== undefined && !isLeaseLive(lease, nowMs)
+				const shouldHeartbeat =
+					id === own ||
+					lease === undefined ||
+					activityChanged ||
+					(expired && session.lastActivityMs > lease.heartbeatAtMs)
+				if (shouldHeartbeat) {
+					heartbeatSessionLease(noticeRoot, id, nowMs, leaseTtlMs)
+					observedActivity.set(id, session.lastActivityMs)
+				} else if (previous === undefined) {
+					observedActivity.set(id, session.lastActivityMs)
+				}
+			}
+			if (own !== undefined && !scan.sessions.some((session) => session.sessionId === own)) {
+				heartbeatSessionLease(noticeRoot, own, nowMs, leaseTtlMs)
+			}
+		} catch (error) {
+			lines.push(degradedLine(COMMAND, errorCause(error)))
+		}
+	}
+
+	/** Keeps one pending notice per live stuck session and clears every resolved, replaced or ghost record. */
+	async function syncNotices(
+		scan: SessionStateScan,
+		delegations: Map<string, Delegation>,
+		tasks: readonly SubagentTask[],
+		nowMs: number,
+		lines: string[],
+		own?: string,
+	): Promise<void> {
+		touchObservedLeases(scan, own, nowMs, lines)
+		const candidates: NoticeCandidate[] = []
+		for (const session of scan.sessions) {
+			if (session.phase !== "idle" && session.phase !== "stalled") continue
+			const delegation = delegationOf(session, delegations)
+			const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
+			if (orchestratorSessionId === undefined) continue
+			const subdivide = subdivideRuleApplies(session, tasks, nowMs, subagentThresholdMs)
+			candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
+		}
+		try {
+			const synced = await syncNoticeRecords(noticeRoot, candidates, scan.sessions, nowMs, (session) =>
+				collectNoticeEvidence(session, exec, gitEvidenceCache, nowMs),
+			)
+			for (const failure of synced.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
+		} catch (error) {
+			lines.push(degradedLine(COMMAND, errorCause(error)))
+		}
+	}
+
 
 	/**
 	 * Delivers into *this* session the reports and prompt announcements addressed to it, once per state change.
@@ -520,6 +621,23 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 }
 
 export default sessionMonitor
+
+/**
+ * S14: a session working on an issue whose running subagents are all idle or stopped must subdivide. The issue comes
+ * from the worktree/cwd path, and every running child task read from the subagent store must be past its threshold.
+ */
+function subdivideRuleApplies(
+	session: SessionState,
+	tasks: readonly SubagentTask[],
+	nowMs: number,
+	thresholdMs: number,
+): boolean {
+	if ((issueNumberOf(session.worktree) ?? issueNumberOf(session.cwd)) === undefined) return false
+	const children = tasks.filter((task) => task.parentSessionId === session.sessionId)
+	const watches = watchSubagentTasks(children, { nowMs, thresholdMs })
+	if (watches.length === 0) return false
+	return watches.every((watch) => watch.phase !== "advancing")
+}
 
 /** A missing store is not a failure: a machine with no delegated session simply has no delegation record. */
 function isMissing(error: unknown): boolean {
