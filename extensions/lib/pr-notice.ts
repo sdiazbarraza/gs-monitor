@@ -38,6 +38,7 @@ import { join } from "node:path"
 import type { MonitorEnv } from "./env.ts"
 import {
 	acquireMonitorNoticeWriter,
+	acquireNoticeWriterForAck,
 	writeFileAtomicSync,
 	verifyNoticeWriter,
 	type NoticeWriterLease,
@@ -500,6 +501,8 @@ export class PrDecisionValidationError extends Error {
 export interface ResolvePrDecisionOptions {
 	nowMs: number
 	orchestratorSessionId?: string
+	/** Environment for the bounded ack lease retries (S26); defaults to `process.env`. */
+	env?: MonitorEnv
 }
 
 export interface ResolvedPrOutcome {
@@ -560,9 +563,11 @@ export function resolvePrDecisionDecision(
 		decision.question = params.question
 		decision.alternatives = params.alternatives
 	}
-	const writer = acquireMonitorNoticeWriter(root, options.nowMs)
+	const writer = acquireNoticeWriterForAck(root, options.nowMs, { env: options.env })
 	if (writer === undefined) {
-		throw new Error(`${RESOLVE_PR_DECISION_TOOL} · no disponible: otro escritor mantiene el almacén de avisos de PR`)
+		throw new Error(
+			`${RESOLVE_PR_DECISION_TOOL} · error de contención: otro escritor mantiene el lease del almacén de avisos de PR`,
+		)
 	}
 	const resolved: ResolvedPrNoticeRecord = {
 		...record,

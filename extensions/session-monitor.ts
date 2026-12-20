@@ -570,7 +570,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				const own = ownSessionId((toolCtx ?? {}) as SessionContext)
 				let outcome
 				try {
-					outcome = resolveNoticeDecision(noticeRoot, rawParams, { nowMs: now(), orchestratorSessionId: own })
+					outcome = resolveNoticeDecision(noticeRoot, rawParams, {
+						nowMs: now(),
+						orchestratorSessionId: own,
+						env,
+					})
 				} catch (error) {
 					if (error instanceof NoticeDecisionValidationError) throw error
 					throw new Error(`${COMMAND} · no disponible: ${RESOLVE_NOTICE_TOOL}: ${errorCause(error)}`)

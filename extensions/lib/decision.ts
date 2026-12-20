@@ -31,8 +31,9 @@
  * the chosen continuation is the best one.
  */
 
+import type { MonitorEnv } from "./env.ts"
 import {
-	acquireMonitorNoticeWriter,
+	acquireNoticeWriterForAck,
 	closeNoticeRecord,
 	readNoticeRecords,
 	resolvedClosure,
@@ -69,6 +70,8 @@ export interface ResolveNoticeOptions {
 	nowMs: number
 	/** The orchestrator session that made the call, when the runtime names it. */
 	orchestratorSessionId?: string
+	/** Environment for the bounded ack lease retries (S26); defaults to `process.env`. */
+	env?: MonitorEnv
 }
 
 export interface ResolvedNoticeOutcome {
@@ -132,9 +135,11 @@ export function resolveNoticeDecision(
 		decision.alternatives = params.alternatives
 	}
 	const closure = resolvedClosure(decision, options.nowMs)
-	const writer = acquireMonitorNoticeWriter(root, options.nowMs)
+	const writer = acquireNoticeWriterForAck(root, options.nowMs, { env: options.env })
 	if (writer === undefined) {
-		throw new Error(`${RESOLVE_NOTICE_TOOL} · no disponible: otro escritor mantiene el almacén de avisos`)
+		throw new Error(
+			`${RESOLVE_NOTICE_TOOL} · error de contención: otro escritor mantiene el lease del almacén de avisos`,
+		)
 	}
 	const closed = closeNoticeRecord(root, notice, closure, {
 		expectedRevision: notice.revision,
