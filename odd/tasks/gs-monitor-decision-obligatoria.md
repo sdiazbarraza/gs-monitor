@@ -37,7 +37,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - T2 · S5-S7, S11-S12 · gentle-ai-worker · `c28c28d` · herramienta `resolveNotice` con validación, `escalate`, README con rúbrica y salida · spot check 75/75 en verde; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · edición en `extensions/lib/decision.ts` (nuevo), `extensions/session-monitor.ts`, `extensions/lib/idle-notice.ts`, `tests/` y `README.md` (no hizo falta `package.json`).
 - T3 · S14 y S19 · gentle-ai-worker · `be447ef` · 626 líneas cambiadas; spot check 95/95 en verde; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · regla de subdivisión para sesiones con subagentes en idle, tope de reintentos (`GS_MONITOR_NOTICE_MAX_RETRIES`, 3 por defecto) y cierre `dead-letter` que escala al humano.
 - T4 · S15-S18 y S20 · gentle-ai-worker · `pendiente` · lease con heartbeat, escritor único con revisión, escritura atómica, log append-only con compactación y caché TTL del evidence git · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
-- T5 · S21-S24 · gentle-ai-worker · `pendiente` · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh` · edición en `extensions/pr-monitor.ts`, `extensions/lib/prs.ts`, `extensions/lib/pr-notice.ts` (nuevo), `tests/` y `README.md`.
+- T5 · S21-S24 · gentle-ai-worker · 7 slices atómicos de ≤400 líneas: `74045dc` (334), `8c3310f` (335), `28a0888` (360), `ef6da1d` (375), `2652bf0` (386), `96a7f6c` (395), `9d1fc2d` (399) · árbol final idéntico a `t5-single` (`cdb8504`); spot check previo 50/50 · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh`.
 - T6 · S25 · gentle-ai-worker · `f7894cc` · 185 líneas; spot check 44/44; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · migra los avisos `.json` legacy al log `.jsonl` conservando estado, relojes y contadores.
 
 ## Log
@@ -64,3 +64,5 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - L20 (verbatim): «si corrigela».
 - L21 (decisión del humano): la review de T4 (`review-65775ad05f763c49`) cerró en `escalated`; el humano ordena corregir la migración del `.json` legacy como T6, en un commit nuevo que será candidato propio.
 - L22 (evidencia de T6): `f7894cc` entregado tras RED de 2 fallos y GREEN 44/44, con spot check 44/44; assess sin review por `under_budget`. Los dos hallazgos corroborados de la review de T4 (R3-001 y R4-legacy-json-store-abandoned) quedan cubiertos por S25.
+- L23 (verbatim): «si partelo en 3 slices», «7 de 400 o menos».
+- L24 (decisión del orquestador): el commit único `cdb8504` (2578 líneas) se partió en 7 slices de ≤400 líneas con el árbol final idéntico; la rama `t5-single` conserva el original. Cada slice es candidato propio para assess y review.
