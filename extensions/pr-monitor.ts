@@ -30,6 +30,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { parseMonitorArgument } from "./lib/command.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
 import { defaultExec, type Exec } from "./lib/exec.ts"
+import { readNoticeMaxRetries } from "./lib/idle-notice.ts"
 import {
 	createMonitor,
 	degradedLine,
@@ -38,6 +39,11 @@ import {
 	type MonitorTimers,
 } from "./lib/monitor.ts"
 import {
+	prObservationOf,
+	resolvePrNoticeRoot,
+	syncPrNoticeRecords,
+} from "./lib/pr-notice.ts"
+import {
 	createGhStateCache,
 	GH_CACHE_TTL_ENV,
 	GH_CACHE_TTL_MS,
@@ -45,12 +51,15 @@ import {
 	PR_INTERVAL_MS,
 } from "./lib/prs.ts"
 import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
+import { createSessionStateReader } from "./lib/session-state.ts"
+import { resolveSessionsRoot } from "./lib/sessions.ts"
 
 export const COMMAND = "pr-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_PR_INTERVAL_MS"
 export const MESSAGE_TYPE = "gs-monitor.pr-monitor"
 /** First line of every announcement, the same shape as the runtime notices. */
 export const HEADER = `[${COMMAND}]`
+const ORCHESTRATOR_PERSONA = "orquestador"
 
 export interface PrMonitorDeps {
 	env?: MonitorEnv
@@ -60,14 +69,29 @@ export interface PrMonitorDeps {
 	/** The registry `/gs-monitor` drives; defaults to the process-wide one. */
 	registry?: MonitorRegistry
 }
+
+interface PrSessionContext {
+	cwd?: string
+	ui?: { notify?: (message: string, level?: string) => void }
+	sessionManager?: {
+		getCwd?(): string
+		getSessionDir?(): string
+		getSessionId?(): string
+		getSessionFile?(): string | undefined
+	}
+}
+
 export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	const env = deps.env ?? process.env
 	const exec = deps.exec ?? defaultExec
 	const now = deps.now ?? (() => Date.now())
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, PR_INTERVAL_MS)
 	const registry = deps.registry ?? monitorRegistry
+	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
+	const prNoticeRoot = resolvePrNoticeRoot({ env, sessionsRoot })
 	// S24: the gh state cache lives in process memory only, never written to disk.
 	const ghCache = createGhStateCache(readIntervalMs(env, GH_CACHE_TTL_ENV, GH_CACHE_TTL_MS))
+	const reader = createSessionStateReader()
 
 	// The last text announced; a refresh that repeats it sends nothing.
 	let announced: string | undefined
@@ -86,6 +110,23 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 					nowMs,
 				})
 				const lines = [...report.lines]
+				// S24: a degraded read keeps existing records untouched; only a complete read reconciles them.
+				if (!report.degraded) {
+					const orchestratorId = orchestratorIdFor(ctx as unknown as PrSessionContext, nowMs)
+					if (orchestratorId !== undefined) {
+						const observations = report.pullRequests.map((pullRequest) =>
+							prObservationOf(pullRequest, report.repoRoot ?? ctx.cwd),
+						)
+						try {
+							const synced = syncPrNoticeRecords(prNoticeRoot, observations, orchestratorId, nowMs)
+							for (const failure of synced.failures) {
+								lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
+							}
+						} catch (error) {
+							lines.push(degradedLine(COMMAND, errorCause(error)))
+						}
+					}
+				}
 				return lines
 			} catch (error) {
 				return [degradedLine(COMMAND, errorCause(error))]
@@ -101,6 +142,32 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 			announced = text
 		},
 	})
+
+	/** The orchestrator session this activation reports to, or undefined when the session has no id yet. */
+	function orchestratorIdFor(ctx: PrSessionContext, nowMs: number): string | undefined {
+		const own = ownSessionId(ctx)
+		if (own === undefined) return undefined
+		let sessions
+		try {
+			sessions = reader.scan(sessionsRoot, { nowMs }).sessions
+		} catch {
+			return own
+		}
+		const self = sessions.find((session) => session.sessionId === own)
+		if (self?.persona === ORCHESTRATOR_PERSONA) return own
+		let chosen: (typeof sessions)[number] | undefined
+		for (const candidate of sessions) {
+			if (candidate.persona !== ORCHESTRATOR_PERSONA) continue
+			if (candidate.sessionId === own) continue
+			if (chosen === undefined || candidate.sessionId > chosen.sessionId) chosen = candidate
+		}
+		return chosen?.sessionId ?? own
+	}
+
+	function ownSessionId(ctx: PrSessionContext): string | undefined {
+		const id = ctx.sessionManager?.getSessionId?.()
+		return id === undefined || id.length === 0 ? undefined : id
+	}
 
 
 	// One code path per monitor: `/pr-monitor` and `/gs-monitor` drive this same pair.
