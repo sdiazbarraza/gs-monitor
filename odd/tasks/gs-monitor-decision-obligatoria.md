@@ -29,6 +29,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - S22: La obligación de S2 se extiende a PRs: mientras un PR del registro esté en estado accionable, el orquestador no cierra turno sin una decisión registrada con `resolvePrDecision` (acción, motivo, siguiente paso y evidencia) o una decisión de tipo `escalate`.
 - S23: Rúbrica de PR en orden de prioridad: (1) checks rojos o conflicto, actuar; (2) PR de más de 400 líneas, dividir en PRs encadenados; (3) revisión pedida o consentimiento de review RDD pendiente, escalar al humano; (4) checks todavía corriendo, esperar sin bucle con la observación renovada; (5) nada que hacer, cerrar el registro con la evidencia observada.
 - S24: El estado de `gh` va con caché TTL en memoria y la evidencia de la acción queda en el registro del PR; cualquier fallo de `gh` degrada a «no disponible» con causa y nunca rompe la sesión.
+- S25: Migración del almacén legacy: un aviso pendiente que existe como `<session id>.json` del formato anterior se lee y se migra al log `.jsonl` por sesión sin perder su estado pendiente ni sus contadores, y nunca queda invisible para `resolveNotice` ni sin cierre. Un `.json` ilegible degrada a «no disponible» con causa y no se borra.
 
 ## Tasks
 
@@ -37,6 +38,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - T3 · S14 y S19 · gentle-ai-worker · `be447ef` · 626 líneas cambiadas; spot check 95/95 en verde; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · regla de subdivisión para sesiones con subagentes en idle, tope de reintentos (`GS_MONITOR_NOTICE_MAX_RETRIES`, 3 por defecto) y cierre `dead-letter` que escala al humano.
 - T4 · S15-S18 y S20 · gentle-ai-worker · `pendiente` · lease con heartbeat, escritor único con revisión, escritura atómica, log append-only con compactación y caché TTL del evidence git · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
 - T5 · S21-S24 · gentle-ai-worker · `pendiente` · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh` · edición en `extensions/pr-monitor.ts`, `extensions/lib/prs.ts`, `extensions/lib/pr-notice.ts` (nuevo), `tests/` y `README.md`.
+- T6 · S25 · gentle-ai-worker · `pendiente` · corrección acotada de T4: leer y migrar los avisos `.json` legacy al log `.jsonl` · edición en `extensions/lib/idle-notice.ts`, `tests/session-monitor-progress.test.ts` y `README.md`.
 
 ## Log
 
@@ -59,3 +61,5 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - L17 (evidencia de T3): `be447ef` entregado con RED 2 fallos y GREEN 34/34, spot check de 95/95; assess sin review por `under_budget`. La escalada de `dead-letter` usa `ctx.ui.notify` visible a propósito, distinto de los recordatorios ocultos de S13.
 - L18 (verbatim): «y como esto aplica para el monitoreo de PR's?» y «Si!».
 - L19 (decisión del humano): S21-S24 extienden la obligación y los patrones a `pr-monitor` en T5; se implementa después de T4 porque comparte `README.md` y `tests/`.
+- L20 (verbatim): «si corrigela».
+- L21 (decisión del humano): la review de T4 (`review-65775ad05f763c49`) cerró en `escalated`; el humano ordena corregir la migración del `.json` legacy como T6, en un commit nuevo que será candidato propio.
