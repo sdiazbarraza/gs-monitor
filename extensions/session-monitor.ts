@@ -67,6 +67,12 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { parseMonitorArgument } from "./lib/command.ts"
+import {
+	DECISION_RUBRIC,
+	NoticeDecisionValidationError,
+	resolveNoticeDecision,
+	RESOLVE_NOTICE_TOOL,
+} from "./lib/decision.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
 import { defaultExec, type Exec } from "./lib/exec.ts"
 import {
@@ -507,6 +513,82 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		}
 	}
 
+	// S5-S7: the orchestrator records its decision with a tool; a valid call closes the pending notice as `resolved`.
+	// Validation happens before any write, so a rejected call leaves the notice and its counters untouched (S6).
+	if (typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: RESOLVE_NOTICE_TOOL,
+			label: "Resolver aviso pendiente",
+			description:
+				"Registra la decisión del orquestador sobre un aviso PENDIENTE del monitor y lo cierra como resolved. " +
+				"Guarda sesión, aviso, acción elegida, motivo (nombrando el paso de la rúbrica S12 que aplicó), siguiente paso, " +
+				"evidencia observada de lo que ya se ejecutó y marca de tiempo. Para una decisión humana usa type \"escalate\" " +
+				"con la pregunta y las alternativas tal como llegaron. Rechaza con error de validación un motivo vacío, un aviso " +
+				"desconocido o una acción sin evidencia. Rúbrica de mejor continuación, en orden: " +
+				DECISION_RUBRIC.join("; ") +
+				".",
+			promptSnippet: "resolveNotice: registra la decisión que cierra un aviso pendiente de sesión inactiva o bloqueada",
+			promptGuidelines: [
+				"Llamá resolveNotice solo después de ejecutar la acción elegida o de escalar al humano; incluí la evidencia exacta de la llamada hecha.",
+				"El motivo debe nombrar el paso de la rúbrica S12 que aplicó (1 escalar, 2 responder alternativa, 3 relanzar con gs-tab, 4 cerrar tab y devolver unidad, 5 escalar).",
+				"Para escalar al humano usá type: \"escalate\" con question y alternatives tal como llegaron.",
+			],
+			parameters: {
+				type: "object",
+				additionalProperties: false,
+				required: ["sessionId", "reason", "evidence"],
+				properties: {
+					sessionId: { type: "string", description: "Id de la sesión cuyo aviso pendiente se resuelve." },
+					type: {
+						type: "string",
+						enum: ["action", "escalate"],
+						description: "Tipo de decisión: action (acción ejecutada) o escalate (decisión humana).",
+					},
+					action: {
+						type: "string",
+						description:
+							"Acción elegida y ya ejecutada: gs-tab <persona>, herdr tab close <tab>, subagent_send_message, orchestrator_send_message, escalate u otra.",
+					},
+					reason: {
+						type: "string",
+						description: "Motivo de por qué es la mejor continuación; nombra el paso de la rúbrica S12 que aplicó.",
+					},
+					nextStep: { type: "string", description: "Siguiente paso concreto." },
+					evidence: {
+						type: "string",
+						description: "Evidencia observada de la llamada ya ejecutada (por ejemplo, gs-tab polar desde <worktree>).",
+					},
+					question: { type: "string", description: "Para type escalate: la pregunta tal como llegó." },
+					alternatives: {
+						type: "array",
+						items: { type: "string" },
+						description: "Para type escalate: las alternativas tal como llegaron.",
+					},
+				},
+			} as never,
+			async execute(_toolCallId, rawParams, _signal, _onUpdate, toolCtx) {
+				const own = ownSessionId((toolCtx ?? {}) as SessionContext)
+				let outcome
+				try {
+					outcome = resolveNoticeDecision(noticeRoot, rawParams, { nowMs: now(), orchestratorSessionId: own })
+				} catch (error) {
+					if (error instanceof NoticeDecisionValidationError) throw error
+					throw new Error(`${COMMAND} · no disponible: ${RESOLVE_NOTICE_TOOL}: ${errorCause(error)}`)
+				}
+				const decision = outcome.decision
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `${RESOLVE_NOTICE_TOOL} · aviso de ${outcome.record.persona} (${outcome.record.sessionId}) resuelto como ${String(decision.type)} · acción: ${String(decision.action)}`,
+						},
+					],
+					details: { gsMonitor: { resolvedNotice: outcome.record.sessionId, decision } },
+				}
+			},
+		})
+	}
+
 	// One code path per monitor: `/session-monitor` and `/gs-monitor` drive this same pair.
 	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
 
@@ -699,7 +781,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Entrega al orquestador el reporte de avance de cada sesión delegada (tarea, último paso y si espera una decisión, una vez por cambio de estado) y aplica por teclado (kitty, herdr, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
+			"Entrega al orquestador el reporte de avance de cada sesión (tarea, último paso y si espera una decisión, una vez por cambio de estado), mantiene un aviso PENDIENTE por cada sesión detenida pasada el umbral —con persona, sesión, worktree, tab, minutos, último paso, número de issue del worktree, rama, último commit, cantidad de cambios sin commitear y la última línea del asistente, acotado y con no disponible si una lectura falla— y lo re-inyecta al orquestador en cada turno (y al intentar cerrar el turno) con la acción obligatoria —herdr tab close <tab>, gs-tab <persona> desde su worktree, orchestrator_send_message con el trabajo pendiente, o subdividir con listado TODO y subagent_run cuando trabaja en una issue con todos sus subagentes en idle o detenidos— hasta que la sesión avanza, se relanza, se resuelve o pasa el tope de reintentos y escala al humano en dead-letter, y aplica por teclado (herdr, kitty, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {

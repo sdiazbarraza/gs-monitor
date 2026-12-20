@@ -432,6 +432,7 @@ gs-monitor/
 │   ├── gs-monitor.ts             /gs-monitor on|off, the aggregator over the registry
 │   └── lib/
 │       ├── command.ts            on/off/usage grammar
+│       ├── decision.ts           resolveNotice validation, decision record and S12 rubric text
 │       ├── env.ts                environment overrides
 │       ├── exec.ts               bounded command runner (git, gh, kitten)
 │       ├── kitty.ts              kitten @ ls reader and kitty tab lines (kept as a library; no monitor paints them)
