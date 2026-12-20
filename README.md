@@ -438,6 +438,7 @@ gs-monitor/
 │       ├── monitor.ts            shared periodic refresh, render and degradation
 │       ├── prompt-keys.ts        kitty/herdr/tmux keyboard transport for a pending prompt
 │       ├── prompt-watch.ts       pending-prompt records, reply matching and the high-risk gate
+│       ├── idle-notice.ts        pending idle notices, liveness pruning and the re-injected reminder
 │       ├── session-progress.ts   progress records, the orchestrator addressed and the delivered report
 │       ├── registry.ts           the named start/stop pair of every monitor
 │       ├── prs.ts                gh pr list reader and check-state formatting

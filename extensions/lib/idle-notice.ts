@@ -869,6 +869,216 @@ function leasePath(root: string, sessionId: string): string {
 	return join(root, ".leases", `${name}${LEASE_SUFFIX}`)
 }
 
+/** The pending notices one orchestrator session must re-inject, in deterministic order. */
+export function noticesFor(scan: NoticeRecordScan, orchestratorSessionId: string): IdleNoticeRecord[] {
+	return scan.records
+		.filter((record) => record.orchestratorSessionId === orchestratorSessionId)
+		.sort((left, right) => left.sessionId.localeCompare(right.sessionId))
+}
+
+/** The retry cap configured for this activation (S19); a non-positive or invalid value falls back to the default. */
+export function readNoticeMaxRetries(env?: MonitorEnv): number {
+	return readIntervalMs(env, NOTICE_MAX_RETRIES_ENV, NOTICE_MAX_RETRIES)
+}
+
+/**
+ * Delivers one reminder round: every pending notice still under its retry cap records one more delivery attempt
+ * (at-least-once, unacked until closure), and any notice that already used its initial delivery plus the cap
+ * dead-letters instead of blocking again (S19).
+ */
+export function deliverNoticeRecords(
+	root: string,
+	notices: readonly IdleNoticeRecord[],
+	nowMs: number,
+	maxRetries: number,
+): { delivered: IdleNoticeRecord[]; deadLettered: DeadLetteredNoticeRecord[] } {
+	const delivered: IdleNoticeRecord[] = []
+	const deadLettered: DeadLetteredNoticeRecord[] = []
+	for (const notice of notices) {
+		const attempts = notice.deliveryAttempts ?? 0
+		if (attempts > maxRetries) {
+			const evidence: DeadLetterEvidence = {
+				state: notice.phase,
+				minutes: notice.minutes,
+				lastStep: notice.lastStep ?? "no disponible",
+				attempts,
+			}
+			if (notice.issue !== undefined) evidence.issue = notice.issue
+			const closure: NoticeClosureInput = {
+				status: "dead-letter",
+				closedAtMs: nowMs,
+				reason: "retry-cap",
+				escalatedToHuman: true,
+				evidence,
+			}
+			const closed = closeNoticeRecord(root, notice, closure, {
+				expectedRevision: notice.revision,
+				writer: acquireMonitorNoticeWriter(root, nowMs),
+				nowMs,
+			})
+			if (!closed) continue
+			deadLettered.push({ ...notice, ...closure, status: "dead-letter" } as DeadLetteredNoticeRecord)
+			continue
+		}
+		const updated: IdleNoticeRecord = { ...notice, deliveryAttempts: attempts + 1, lastDeliveredAtMs: nowMs }
+		publishNoticeRecord(root, updated, {
+			expectedRevision: notice.revision,
+			writer: acquireMonitorNoticeWriter(root, nowMs),
+			nowMs,
+		})
+		delivered.push(updated)
+	}
+	return { delivered, deadLettered }
+}
+
+/** One visible line that escalates a dead-lettered notice to the human with its bounded evidence (S19). */
+export function formatDeadLetterEscalation(record: DeadLetteredNoticeRecord, command = "session-monitor"): string {
+	const issue = record.issue === undefined ? "no disponible" : `#${record.issue}`
+	const branch = boundedLine(record.branch, NOTICE_FIELD_MAX) ?? "no disponible"
+	const lastCommit = boundedLine(record.lastCommit, NOTICE_COMMIT_MAX) ?? "no disponible"
+	const lastStep = boundedLine(record.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
+	const lastAssistant = boundedLine(record.lastAssistant, NOTICE_TEXT_MAX) ?? "no disponible"
+	return [
+		`${command} · aviso en dead-letter: ${record.persona} · ${record.project} · sesión ${record.sessionId}`,
+		`escalado al humano tras ${record.evidence.attempts} intentos sin ack`,
+		`evidencia: ${record.minutes} min sin avance · ${record.phase} · issue ${issue} · rama ${branch} · último commit ${lastCommit} · último paso ${lastStep} · tab/worktree ${record.tab} · último texto: ${lastAssistant}`,
+	].join(" · ")
+}
+
+/** The exact required action repeated to the orchestrator while any notice is pending. */
+export function formatNoticeReminder(notices: readonly IdleNoticeRecord[], command = "session-monitor"): string {
+	return notices
+		.slice()
+		.sort((left, right) => left.sessionId.localeCompare(right.sessionId))
+		.map((notice) => {
+			const phase = notice.phase === "stalled" ? "pegada dentro de una llamada" : "en idle"
+			const worktree = notice.worktree === undefined ? "" : ` · worktree ${notice.worktree}`
+			const lastStep = boundedLine(notice.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
+			const issue = notice.issue === undefined ? "no disponible" : `#${notice.issue}`
+			const gitCause = boundedLine(notice.gitError, NOTICE_FIELD_MAX)
+			const unavailable = gitCause === undefined ? "no disponible" : `no disponible (${gitCause})`
+			const branch = boundedLine(notice.branch, NOTICE_FIELD_MAX) ?? unavailable
+			const lastCommit = boundedLine(notice.lastCommit, NOTICE_COMMIT_MAX) ?? unavailable
+			const dirty = notice.dirty === undefined ? unavailable : String(notice.dirty)
+			const lastAssistant = boundedLine(notice.lastAssistant, NOTICE_TEXT_MAX) ?? "no disponible"
+			const action =
+				notice.subdivide === true
+					? `acción obligatoria: subdividir la issue ${issue} — todos sus subagentes están en idle o detenidos; dejá un listado TODO explícito de las subtareas restantes y relanzá workers con subagent_run; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
+					: `acción obligatoria: herdr tab close <tab> (la pestaña de ${notice.persona} en ${notice.tab}); gs-tab ${notice.persona} desde ${notice.tab}; orchestrator_send_message con el trabajo pendiente; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
+			const body = [
+				`${command} · aviso PENDIENTE de ${notice.persona} · ${notice.project} · sesión ${notice.sessionId}`,
+				`${notice.minutes} min sin avance · ${phase} · tab/worktree ${notice.tab}${worktree} · cwd ${notice.cwd} · último paso ${lastStep}`,
+				`issue ${issue} · rama ${branch} · último commit ${lastCommit} · dirty ${dirty}`,
+				`último texto de ${notice.persona}: ${lastAssistant}`,
+				action,
+			].join("\n")
+			return sessionMessage(notice.persona, notice.sessionId, body)
+		})
+		.join("\n\n")
+}
+
+/** In-memory, per-activation cache of the read-only git evidence, keyed by session and worktree (S20). */
+export interface GitEvidenceCache {
+	get(key: string, nowMs: number): NoticeEvidence | undefined
+	set(key: string, nowMs: number, evidence: NoticeEvidence): void
+}
+
+/** Creates a bounded-TTL git evidence cache that lives only in process memory, never on disk (S20). */
+export function createGitEvidenceCache(ttlMs: number): GitEvidenceCache {
+	const entries = new Map<string, { atMs: number; evidence: NoticeEvidence }>()
+	return {
+		get(key, nowMs) {
+			const entry = entries.get(key)
+			if (entry === undefined || nowMs - entry.atMs >= ttlMs) return undefined
+			return { ...entry.evidence }
+		},
+		set(key, nowMs, evidence) {
+			entries.set(key, { atMs: nowMs, evidence: { ...evidence } })
+		},
+	}
+}
+
+/**
+ * Reads the bounded evidence for one stuck session: the issue number in its worktree path, its last step, the last
+ * assistant line and read-only git evidence (branch, last commit subject, dirty path count) from the worktree. Every
+ * failed read leaves its field undefined so the reminder says "no disponible" with its cause and the notice is still
+ * produced. Git evidence is cached in memory per session and worktree for the cache TTL (S20).
+ */
+export async function collectNoticeEvidence(
+	session: SessionState,
+	exec: Exec,
+	cache?: GitEvidenceCache,
+	nowMs = Date.now(),
+): Promise<NoticeEvidence> {
+	const evidence: NoticeEvidence = {}
+	const issue = issueNumberOf(session.worktree) ?? issueNumberOf(session.cwd)
+	if (issue !== undefined) evidence.issue = issue
+	const lastStep = boundedLine(session.openTool ?? session.lastStep, NOTICE_FIELD_MAX)
+	if (lastStep !== undefined) evidence.lastStep = lastStep
+	const lastAssistant = boundedLine(session.lastAssistant, NOTICE_TEXT_MAX)
+	if (lastAssistant !== undefined) evidence.lastAssistant = lastAssistant
+	const worktree = session.worktree ?? session.cwd
+	if (worktree === undefined || worktree.length === 0) return evidence
+	const key = `${session.sessionId}\u0000${worktree}`
+	const cached = cache?.get(key, nowMs)
+	if (cached !== undefined) return { ...evidence, ...cached }
+	const [branchResult, commitResult, statusResult] = await Promise.all([
+		readGit(exec, worktree, ["rev-parse", "--abbrev-ref", "HEAD"]),
+		readGit(exec, worktree, ["log", "-1", "--format=%s"]),
+		readGit(exec, worktree, ["status", "--porcelain"]),
+	])
+	const gitEvidence: NoticeEvidence = {}
+	const causes: string[] = []
+	const branch = boundedLine(branchResult.stdout, NOTICE_FIELD_MAX)
+	if (branch !== undefined) gitEvidence.branch = branch
+	else if (branchResult.cause !== undefined) causes.push(branchResult.cause)
+	const lastCommit = boundedLine(commitResult.stdout, NOTICE_COMMIT_MAX)
+	if (lastCommit !== undefined) gitEvidence.lastCommit = lastCommit
+	else if (commitResult.cause !== undefined) causes.push(commitResult.cause)
+	if (statusResult.stdout !== undefined) {
+		gitEvidence.dirty = statusResult.stdout.split("\n").filter((line) => line.trim().length > 0).length
+	} else if (statusResult.cause !== undefined) {
+		causes.push(statusResult.cause)
+	}
+	if (causes.length > 0) {
+		const cause = boundedLine([...new Set(causes)].join("; "), NOTICE_TEXT_MAX)
+		if (cause !== undefined) gitEvidence.gitError = cause
+	}
+	cache?.set(key, nowMs, gitEvidence)
+	return { ...evidence, ...gitEvidence }
+}
+
+/** Parses `issue-<n>-...` (or `issue-<n>`) from a worktree path, when the path carries one. */
+export function issueNumberOf(path: string | undefined): number | undefined {
+	if (path === undefined || path.length === 0) return undefined
+	const match = /(?:^|[\\/_-])issue-(\d+)(?:-|[\\/]|$)/.exec(path)
+	if (match === null) return undefined
+	const issue = Number(match[1])
+	return Number.isSafeInteger(issue) && issue > 0 ? issue : undefined
+}
+
+async function readGit(exec: Exec, cwd: string, args: readonly string[]): Promise<{ stdout?: string; cause?: string }> {
+	try {
+		const result = await exec("git", args, { cwd, timeoutMs: NOTICE_GIT_TIMEOUT_MS })
+		if (result.error !== undefined || result.status !== 0) {
+			const cause = firstLine(result.error?.message ?? result.stderr) || `git ${args[0] ?? ""} falló`
+			return { cause }
+		}
+		return { stdout: result.stdout }
+	} catch (error) {
+		return { cause: causeOf(error) }
+	}
+}
+
+function sessionName(sessionId: string): string {
+	const name = sessionId.replace(/[^A-Za-z0-9._-]/g, "_")
+	return name.length > 0 ? name : "sin-id"
+}
+
+function noticePath(root: string, sessionId: string): string {
+	return join(root, `${sessionName(sessionId)}${LOG_SUFFIX}`)
+}
+
 function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord | undefined {
 	const status = record.status
 	if (record.schema !== NOTICE_RECORD_SCHEMA) return undefined
@@ -1017,3 +1227,61 @@ function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord 
 		: { ...base, status: "resolved", closedAtMs, decision: rawDecision as Record<string, unknown> }
 }
 
+/** The observed evidence that closes a pending notice when its session is no longer stuck. */
+function autoResolvedClosure(
+	record: IdleNoticeRecord,
+	session: SessionState | undefined,
+	isLive: boolean,
+	nowMs: number,
+): NoticeClosureInput {
+	if (session === undefined) {
+		return {
+			status: "auto-resolved",
+			closedAtMs: nowMs,
+			reason: "disappeared",
+			evidence: { state: "disappeared", minutes: record.minutes, lastStep: record.lastStep ?? "no disponible" },
+		}
+	}
+	const observedStep = boundedLine(session.openTool ?? session.lastStep, NOTICE_FIELD_MAX) ?? record.lastStep ?? "no disponible"
+	if (!isLive) {
+		return {
+			status: "auto-resolved",
+			closedAtMs: nowMs,
+			reason: "relaunched",
+			evidence: { state: "relaunched", minutes: session.minutes, lastStep: observedStep },
+		}
+	}
+	return {
+		status: "auto-resolved",
+		closedAtMs: nowMs,
+		reason: "advanced",
+		evidence: { state: session.phase, minutes: session.minutes, lastStep: observedStep },
+	}
+}
+
+const TOKEN_PATTERNS: RegExp[] = [
+	/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b/g,
+	/\bgh[pousr]_[A-Za-z0-9]{10,}\b/g,
+	/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g,
+	/\bAKIA[0-9A-Z]{16}\b/g,
+	/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+	/\b(?:token|password|passwd|secret|api[_-]?key|authorization)\s*[:=]\s*\S+/gi,
+]
+
+function boundedLine(value: string | undefined, max: number): string | undefined {
+	if (value === undefined) return undefined
+	let line = firstLine(value).replace(/\s+/g, " ").trim()
+	if (line.length === 0) return undefined
+	for (const pattern of TOKEN_PATTERNS) line = line.replace(pattern, "[redactado]")
+	return line.length <= max ? line : `${line.slice(0, max - 1)}…`
+}
+
+function text(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const line = firstLine(value)
+	return line.length === 0 ? undefined : line
+}
+
+function causeOf(error: unknown): string {
+	return firstLine(error instanceof Error ? error.message : String(error)) || "causa desconocida"
+}
