@@ -1733,6 +1733,139 @@ test("a session with all subagents stopped but no issue in course does not order
 
 // ---------------------------------------------------------------- S19: ack, retry cap and dead-letter
 
+test("a notice delivered without ack dead-letters after the retry cap, stops blocking turn_end and escalates to the human with evidence (S19)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "2" } })
+		const noticePath = noticeLogPath(store, CHILD)
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const first = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.ok(first?.message?.content, "initial delivery must happen at least once")
+		assert.equal(readNoticeLatest(noticePath).deliveryAttempts, 1)
+
+		for (let retry = 1; retry <= 2; retry += 1) {
+			const ended = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0] as
+				| { continue?: boolean; entries?: unknown[] }
+				| undefined
+			assert.equal(ended?.continue, true, `retry ${retry} must still block the turn`)
+			assert.equal(ended?.entries?.length, 1)
+			assert.equal(readNoticeLatest(noticePath).deliveryAttempts, 1 + retry)
+		}
+
+		const deadEnded = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(deadEnded, undefined, "exceeding the retry cap must stop blocking turn_end")
+		const dead = readNoticeLatest(noticePath) as {
+			status?: string
+			reason?: string
+			escalatedToHuman?: boolean
+			evidence?: { attempts?: number; state?: string; minutes?: number; lastStep?: string; issue?: number }
+		}
+		assert.equal(dead.status, "dead-letter")
+		assert.equal(dead.reason, "retry-cap")
+		assert.equal(dead.escalatedToHuman, true)
+		assert.equal(dead.evidence?.attempts, 3)
+		assert.equal(dead.evidence?.state, "stalled")
+		assert.equal(dead.evidence?.lastStep, "edit")
+		assert.ok(Number(dead.evidence?.minutes) >= 8)
+		assert.equal(dead.evidence?.issue, 42)
+
+		const escalation = harness.ui.notices.map((entry) => entry.message).find((message) => /dead-letter/i.test(message))
+		assert.ok(escalation, `expected a visible dead-letter escalation, got ${JSON.stringify(harness.ui.notices)}`)
+		assert.match(escalation, /polar/)
+		assert.match(escalation, new RegExp(CHILD))
+		assert.match(escalation, /issue #42/)
+		assert.match(escalation, /edit/)
+		assert.match(escalation, /3 intentos|intentos: 3/)
+
+		// Dead-letter cuts the loop: no reminder, no block and no recreated pending notice.
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+		await harness.timers.tick()
+		assert.equal(readNoticeLatest(noticePath).status, "dead-letter")
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a resolved notice is acknowledged before the retry cap and never dead-letters (S19)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "1" } })
+		const noticePath = noticeLogPath(store, CHILD)
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.ok((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0])
+		const tool = resolveNoticeTool(harness)
+		await tool.execute(
+			"call_ack",
+			{
+				sessionId: CHILD,
+				action: "gs-tab polar",
+				reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+				nextStep: "relanzar polar",
+				evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		assert.equal(readNoticeLatest(noticePath).status, "resolved")
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		await harness.timers.tick()
+		assert.equal(readNoticeLatest(noticePath).status, "resolved")
+		assert.ok(!harness.ui.notices.some((entry) => /dead-letter/i.test(entry.message)))
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S15-S20: distributed persistence patterns
+
 test("a session lease heartbeats, expires and stops an expired session from being live (S15)", async () => {
 	const store = makeStore()
 	try {
@@ -2109,3 +2242,117 @@ test("failed git evidence degrades to no disponible with its cause and stays cac
 
 // ---------------------------------------------------------------- S25: legacy .json notice migration
 
+test("a preexisting legacy .json notice is read and migrated to its session log preserving pending state and counters, and stays resolvable (S25)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		mkdirSync(store.notices, { recursive: true })
+		const legacy = {
+			schema: NOTICE_SCHEMA,
+			status: "pending",
+			sessionId: CHILD,
+			persona: "polar",
+			project: "home-dona-Proyectos-alfa",
+			tab: WORKTREE_ROOT,
+			worktree: WORKTREE_ROOT,
+			cwd: WORKTREE_CWD,
+			minutes: 8,
+			phase: "idle",
+			lastStep: "edit",
+			orchestratorSessionId: ORCHESTRATOR,
+			firstSeenAtMs: NOW - 8 * 60_000,
+			updatedAtMs: NOW - 60_000,
+			deliveryAttempts: 2,
+			lastDeliveredAtMs: NOW - 30_000,
+		}
+		writeFileSync(join(store.notices, `${CHILD}.json`), `${JSON.stringify(legacy, null, "\t")}\n`)
+
+		const harness = await activate(store)
+		const logPath = noticeLogPath(store, CHILD)
+		assert.equal(existsSync(logPath), true, "the legacy notice must be migrated to the session jsonl log")
+		const lines = readFileSync(logPath, "utf8").trim().split("\n")
+		for (const line of lines) JSON.parse(line)
+		const migrated = readNoticeLatest(logPath) as Record<string, unknown>
+		assert.equal(migrated.status, "pending")
+		assert.equal(migrated.sessionId, CHILD)
+		assert.equal(migrated.firstSeenAtMs, legacy.firstSeenAtMs)
+		assert.equal(migrated.deliveryAttempts, legacy.deliveryAttempts)
+		assert.equal(migrated.lastDeliveredAtMs, legacy.lastDeliveredAtMs)
+
+		const injected = (await harness.pi.emit(
+			"before_agent_start",
+			{ type: "before_agent_start", messageType: "user", prompt: "hola" },
+			harness.ctx,
+		))[0] as { message?: { content?: string } } | undefined
+		assert.match(String(injected?.message?.content ?? ""), new RegExp(`sesión ${CHILD}`))
+		const pendingBefore = readNoticeLatest(logPath) as Record<string, unknown>
+		assert.equal(pendingBefore.status, "pending")
+
+		const tool = resolveNoticeTool(harness)
+		await tool.execute(
+			"call_legacy",
+			{
+				sessionId: CHILD,
+				action: "gs-tab polar",
+				reason: "paso 3: inactiva con trabajo pendiente, relanzar con gs-tab",
+				nextStep: "relanzar polar",
+				evidence: `gs-tab polar desde ${WORKTREE_ROOT}`,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		const closedLines = readFileSync(logPath, "utf8").trim().split("\n")
+		assert.ok(closedLines.length >= 2, "the closure is appended to the session log")
+		assert.equal(JSON.parse(closedLines[0] ?? "{}").status, "pending", "the migrated pending entry stays in the append-only log")
+		const closed = readNoticeLatest(logPath) as Record<string, unknown>
+		assert.equal(closed.status, "resolved")
+		assert.equal(closed.sessionId, CHILD)
+		assert.equal(closed.firstSeenAtMs, legacy.firstSeenAtMs)
+		assert.equal(closed.deliveryAttempts, pendingBefore.deliveryAttempts)
+		assert.equal(closed.lastDeliveredAtMs, pendingBefore.lastDeliveredAtMs)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an unreadable legacy .json notice degrades to no disponible with its cause and is never deleted (S25)", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", cwd: WORKTREE_CWD, worktree: WORKTREE_ROOT, mtimeMs: NOW - 30_000 })
+		const harness = await activate(store)
+		mkdirSync(store.notices, { recursive: true })
+		const legacyPath = join(store.notices, `${CHILD}.json`)
+		writeFileSync(legacyPath, "{not json")
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const result = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(result, undefined)
+		assert.match(
+			harness.ui.notices.at(-1)?.message ?? "",
+			new RegExp(`^session-monitor · no disponible: .*${CHILD}\\.json: .+`),
+		)
+		assert.equal(readFileSync(legacyPath, "utf8"), "{not json", "an unreadable legacy file is never deleted")
+		assert.equal(existsSync(noticeLogPath(store, CHILD)), false, "an unreadable legacy file is not migrated")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
