@@ -252,6 +252,22 @@ Each refresh runs one read-only command:
 gh pr list --json number,title,headRefName,headRefOid,statusCheckRollup,additions,deletions,labels,reviewDecision,reviews,comments,reviewRequests,mergeable,mergeStateStatus
 ```
 
+### One durable record per PR (S21)
+
+Every watched open PR owns one append-only log per PR (`pr-<number>.jsonl`) under `GS_MONITOR_PR_NOTICES_DIR`, else `<notices root>/prs`. The record carries `pr`, `title`, `repo`, `branch`, `head`, `checks`, `changedLines`, `reviewRequested`, `rddConsentPending`, `conflict`, the rubric `category`/`reason`/`step`, whether it is `actionable`, `orchestratorSessionId`, the first-seen, updated and renewable observed clocks, delivery counters and revision. A pending record is updated on every refresh (renewing `observedAtMs`/`updatedAtMs`), and its closure keeps the observed evidence: a `resolved` closure stores the full `resolvePrDecision` decision, a `closed` closure stores `evidence` (`branch`, `head`, `checks`, `changedLines`, `reviewRequested`, `rddConsentPending`, `conflict`) with reason `nothing-to-do` or `disappeared`, and a `dead-letter` closure stores the bounded evidence plus the delivery attempts. Writes use the same single-writer fencing lease and crash-consistent atomic write (temporary file, `fsync`, `rename`) as the idle notice store.
+
+### The PR rubric, in priority order (S23)
+
+| Step | Condition in the observed PR | Category | What the orchestrator has to do |
+|---|---|---|---|
+| 1 | `checks: falla` (red checks) or merge conflict | `act` (actionable) | Act on the red checks or the conflict and record the decision |
+| 2 | More than 400 changed lines | `split` (actionable) | Divide into chained PRs and record the decision |
+| 3 | Requested review (`reviewDecision: REVIEW_REQUIRED` or `reviewRequests`) or pending RDD review consent (`rdd:review-consent`) | `escalate` (actionable) | Escalate to the human with the question and alternatives as they arrived |
+| 4 | `checks: pendiente` and nothing above applies | `wait` (not actionable) | Wait without looping: the observation is renewed and the turn is not blocked |
+| 5 | Nothing above applies (`ok` or `sin checks`, ≤400 lines, no review request) | `close` | Close the record with the observed evidence (`reason: "nothing-to-do"`) |
+
+A PR that disappears from `gh pr list` closes its pending record with `reason: "disappeared"` and the last observed evidence. A resolved observation is not reopened while the PR state stays identical; a new head, check state or line count starts a new obligation.
+
 `statusCheckRollup` is collapsed into one state per pull request:
 
 | State | Meaning |

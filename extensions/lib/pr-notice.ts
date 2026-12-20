@@ -71,3 +71,347 @@ export const PR_RUBRIC = [
 	"4 · checks todavía corriendo: esperar sin bucle con la observación renovada",
 	"5 · nada que hacer: cerrar el registro con la evidencia observada",
 ] as const
+
+export type PrRubricCategory = "act" | "split" | "escalate" | "wait" | "close"
+
+export interface PrObservation {
+	pr: number
+	title: string
+	repo: string
+	branch: string
+	head: string
+	checks: CheckSummary
+	changedLines: number
+	reviewRequested: boolean
+	rddConsentPending: boolean
+	conflict: boolean
+}
+
+export interface PrRubricResult {
+	category: PrRubricCategory
+	/** True only for `act`, `split` and `escalate`: those block `turn_end` until decided (S22). */
+	actionable: boolean
+	step: 1 | 2 | 3 | 4 | 5
+	reason: string
+	signature: string
+}
+
+export interface PrObservationEvidence {
+	state: string
+	pr: number
+	repo: string
+	branch: string
+	head: string
+	checks: CheckSummary
+	changedLines: number
+	reviewRequested: boolean
+	rddConsentPending: boolean
+	conflict: boolean
+	reason: string
+}
+
+export interface PendingPrNoticeRecord {
+	schema: string
+	status: "pending"
+	pr: number
+	title: string
+	repo: string
+	branch: string
+	head: string
+	checks: CheckSummary
+	changedLines: number
+	reviewRequested: boolean
+	rddConsentPending: boolean
+	conflict: boolean
+	category: PrRubricCategory
+	actionable: boolean
+	step: number
+	reason: string
+	signature: string
+	orchestratorSessionId: string
+	firstSeenAtMs: number
+	updatedAtMs: number
+	observedAtMs: number
+	deliveryAttempts?: number
+	lastDeliveredAtMs?: number
+	revision?: number
+}
+
+export interface ClosedPrNoticeRecord extends Omit<PendingPrNoticeRecord, "status"> {
+	status: "closed"
+	closedAtMs: number
+	reason: "nothing-to-do" | "disappeared"
+	evidence: PrObservationEvidence
+}
+
+export interface ResolvedPrNoticeRecord extends Omit<PendingPrNoticeRecord, "status"> {
+	status: "resolved"
+	closedAtMs: number
+	decision: Record<string, unknown>
+}
+
+export interface DeadLetterPrEvidence extends PrObservationEvidence {
+	attempts: number
+}
+
+export interface DeadLetteredPrNoticeRecord extends Omit<PendingPrNoticeRecord, "status"> {
+	status: "dead-letter"
+	closedAtMs: number
+	reason: "retry-cap"
+	escalatedToHuman: true
+	evidence: DeadLetterPrEvidence
+}
+
+export type ClosedPrRecord = ClosedPrNoticeRecord | ResolvedPrNoticeRecord | DeadLetteredPrNoticeRecord
+export type StoredPrRecord = PendingPrNoticeRecord | ClosedPrRecord
+
+export interface PrNoticeFailure {
+	scope: string
+	cause: string
+}
+
+export interface PrNoticeScan {
+	records: PendingPrNoticeRecord[]
+	failures: PrNoticeFailure[]
+}
+
+export interface PrSyncResult extends PrNoticeScan {
+	closed: number
+}
+
+/** Resolves the PR notice store: `GS_MONITOR_PR_NOTICES_DIR`, else `<notices root>/prs`. */
+export function resolvePrNoticeRoot(options: { env?: MonitorEnv; sessionsRoot?: string; homeDir?: string } = {}): string {
+	const override = options.env?.[PR_NOTICE_DIR_ENV]?.trim()
+	if (override !== undefined && override.length > 0) return override
+	return join(resolveNoticeRoot(options), "prs")
+}
+
+/** Builds the observation of a parsed pull request from `prs.ts`. */
+export function prObservationOf(summary: {
+	number: number
+	title: string
+	branch?: string
+	head?: string
+	checks: CheckSummary
+	changedLines?: number
+	reviewRequested?: boolean
+	rddConsentPending?: boolean
+	conflict?: boolean
+}, repo: string): PrObservation {
+	return {
+		pr: summary.number,
+		title: firstLine(summary.title) || "(sin título)",
+		repo,
+		branch: summary.branch ?? "no disponible",
+		head: summary.head ?? "no disponible",
+		checks: summary.checks,
+		changedLines: typeof summary.changedLines === "number" ? Math.max(0, Math.floor(summary.changedLines)) : 0,
+		reviewRequested: summary.reviewRequested === true,
+		rddConsentPending: summary.rddConsentPending === true,
+		conflict: summary.conflict === true,
+	}
+}
+
+/** Classifies one PR observation by the S23 rubric, in priority order. */
+export function classifyPullRequest(observation: PrObservation): PrRubricResult {
+	const signature = signatureOf(observation)
+	const actReasons: string[] = []
+	if (observation.checks === "falla") actReasons.push("checks rojos")
+	if (observation.conflict) actReasons.push("conflicto")
+	if (actReasons.length > 0) {
+		return {
+			category: "act",
+			actionable: true,
+			step: 1,
+			reason: `paso 1 · ${actReasons.join(" y ")}: actuar`,
+			signature,
+		}
+	}
+	if (observation.changedLines > PR_SPLIT_LINES) {
+		return {
+			category: "split",
+			actionable: true,
+			step: 2,
+			reason: `paso 2 · PR de ${observation.changedLines} líneas (más de ${PR_SPLIT_LINES}): dividir en PRs encadenados`,
+			signature,
+		}
+	}
+	const escalateReasons: string[] = []
+	if (observation.reviewRequested) escalateReasons.push("revisión pedida")
+	if (observation.rddConsentPending) escalateReasons.push("consentimiento de review RDD pendiente")
+	if (escalateReasons.length > 0) {
+		return {
+			category: "escalate",
+			actionable: true,
+			step: 3,
+			reason: `paso 3 · ${escalateReasons.join(" y ")}: escalar al humano`,
+			signature,
+		}
+	}
+	if (observation.checks === "pendiente") {
+		return {
+			category: "wait",
+			actionable: false,
+			step: 4,
+			reason: "paso 4 · checks corriendo: esperar sin bucle con la observación renovada",
+			signature,
+		}
+	}
+	return {
+		category: "close",
+		actionable: false,
+		step: 5,
+		reason: "paso 5 · nada que hacer: cerrar el registro con la evidencia observada",
+		signature,
+	}
+}
+
+function signatureOf(observation: PrObservation): string {
+	return [
+		observation.pr,
+		observation.repo,
+		observation.branch,
+		observation.head,
+		observation.checks,
+		observation.changedLines,
+		observation.reviewRequested ? "review" : "",
+		observation.rddConsentPending ? "rdd" : "",
+		observation.conflict ? "conflict" : "",
+	].join("|")
+}
+
+function observationEvidence(record: {
+	pr: number
+	repo: string
+	branch: string
+	head: string
+	checks: CheckSummary
+	changedLines: number
+	reviewRequested: boolean
+	rddConsentPending: boolean
+	conflict: boolean
+}, reason: string, state = "pending"): PrObservationEvidence {
+	return {
+		state,
+		pr: record.pr,
+		repo: record.repo,
+		branch: record.branch,
+		head: record.head,
+		checks: record.checks,
+		changedLines: record.changedLines,
+		reviewRequested: record.reviewRequested,
+		rddConsentPending: record.rddConsentPending,
+		conflict: record.conflict,
+		reason,
+	}
+}
+
+interface PrWriteOptions {
+	expectedRevision?: number
+	writer?: NoticeWriterLease
+	nowMs?: number
+}
+
+function prRecordBase(
+	observation: PrObservation,
+	orchestratorSessionId: string,
+	rubric: PrRubricResult,
+	nowMs: number,
+	firstSeenAtMs: number,
+	previous?: StoredPrRecord,
+): PendingPrNoticeRecord {
+	const record: PendingPrNoticeRecord = {
+		schema: PR_NOTICE_SCHEMA,
+		status: "pending",
+		pr: observation.pr,
+		title: observation.title,
+		repo: observation.repo,
+		branch: observation.branch,
+		head: observation.head,
+		checks: observation.checks,
+		changedLines: observation.changedLines,
+		reviewRequested: observation.reviewRequested,
+		rddConsentPending: observation.rddConsentPending,
+		conflict: observation.conflict,
+		category: rubric.category,
+		actionable: rubric.actionable,
+		step: rubric.step,
+		reason: rubric.reason,
+		signature: rubric.signature,
+		orchestratorSessionId,
+		firstSeenAtMs,
+		updatedAtMs: nowMs,
+		observedAtMs: nowMs,
+	}
+	if (previous?.status === "pending") {
+		if (previous.deliveryAttempts !== undefined) record.deliveryAttempts = previous.deliveryAttempts
+		if (previous.lastDeliveredAtMs !== undefined) record.lastDeliveredAtMs = previous.lastDeliveredAtMs
+	}
+	return record
+}
+interface StoredPrRead {
+	all: StoredPrRecord[]
+	failures: PrNoticeFailure[]
+}
+
+function readStoredPrRecords(root: string): StoredPrRead {
+	const failures: PrNoticeFailure[] = []
+	let names: string[]
+	try {
+		names = readdirSync(root)
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { all: [], failures }
+		throw error
+	}
+	const all: StoredPrRecord[] = []
+	for (const name of names.filter((entry) => entry.endsWith(LOG_SUFFIX)).sort()) {
+		const file = join(root, name)
+		try {
+			const entries = loadPrLog(file)
+			const latest = entries.at(-1)
+			if (latest === undefined) throw new Error("log de PR vacío")
+			all.push(latest)
+		} catch (error) {
+			failures.push({ scope: name, cause: causeOf(error) })
+		}
+	}
+	return { all, failures }
+}
+
+function appendPrEntry(root: string, record: StoredPrRecord, options: PrWriteOptions): boolean {
+	mkdirSync(root, { recursive: true, mode: 0o700 })
+	if (options.writer !== undefined) {
+		const nowMs = options.nowMs ?? options.writer.heartbeatAtMs
+		if (!verifyNoticeWriter(root, options.writer, nowMs)) {
+			throw new Error("escritura rechazada: fencing del almacén de avisos de PR vencido o reemplazado")
+		}
+	}
+	const file = prNoticePath(root, record.pr)
+	let entries: StoredPrRecord[] = []
+	try {
+		entries = loadPrLog(file)
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+	}
+	const current = entries.at(-1)
+	const currentRevision = current?.revision ?? 0
+	if (options.expectedRevision !== undefined && options.expectedRevision !== currentRevision) return false
+	const next = { ...record, revision: currentRevision + 1 } as StoredPrRecord
+	entries.push(next)
+	if (entries.length > MAX_LOG_ENTRIES) entries = entries.slice(-KEEP_LOG_ENTRIES)
+	const content = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`
+	writeFileAtomicSync(file, content, 0o600)
+	return true
+}
+
+function prNoticeFileName(pr: number): string {
+	return `pr-${pr}${LOG_SUFFIX}`
+}
+
+function prNoticePath(root: string, pr: number): string {
+	return join(root, prNoticeFileName(pr))
+}
+
+function causeOf(error: unknown): string {
+	return firstLine(error instanceof Error ? error.message : String(error)) || "causa desconocida"
+}
