@@ -486,6 +486,214 @@ export function actionablePrNoticesFor(records: readonly PendingPrNoticeRecord[]
 		.filter((record) => record.actionable && record.orchestratorSessionId === orchestratorSessionId)
 		.sort((left, right) => left.pr - right.pr)
 }
+
+/** A rejected `resolvePrDecision` call: the record and its counters are never touched. */
+export class PrDecisionValidationError extends Error {
+	readonly validation = true
+
+	constructor(detail: string) {
+		super(`${RESOLVE_PR_DECISION_TOOL} · error de validación: ${detail}`)
+		this.name = "PrDecisionValidationError"
+	}
+}
+
+export interface ResolvePrDecisionOptions {
+	nowMs: number
+	orchestratorSessionId?: string
+}
+
+export interface ResolvedPrOutcome {
+	record: ResolvedPrNoticeRecord
+	decision: Record<string, unknown>
+}
+
+interface NormalizedPrDecision {
+	pr: number
+	type: string
+	action: string
+	reason: string
+	nextStep: string
+	evidence: string
+	question?: unknown
+	alternatives?: unknown[]
+}
+
+/**
+ * Validates one `resolvePrDecision` call and closes its pending PR record as `resolved`, keeping the full decision
+ * and the observed PR evidence. Validation runs before any write; a rejected call leaves the store untouched (S22).
+ */
+export function resolvePrDecisionDecision(
+	root: string,
+	rawParams: unknown,
+	options: ResolvePrDecisionOptions,
+): ResolvedPrOutcome {
+	const params = normalizePrDecision(rawParams)
+	const scan = readPrNoticeRecords(root)
+	const record = scan.records.find((entry) => entry.pr === params.pr)
+	if (record === undefined) {
+		const corrupt = scan.failures.find((failure) => failure.scope.includes(`pr-${params.pr}.jsonl`))
+		if (corrupt !== undefined) throw new Error(`${corrupt.scope}: ${corrupt.cause}`)
+		throw new PrDecisionValidationError(`PR desconocido: no hay un aviso pendiente para el PR #${params.pr}`)
+	}
+	const decision: Record<string, unknown> = {
+		schema: PR_DECISION_SCHEMA,
+		type: params.type,
+		pr: record.pr,
+		repo: record.repo,
+		branch: record.branch,
+		head: record.head,
+		checks: record.checks,
+		changedLines: record.changedLines,
+		reviewRequested: record.reviewRequested,
+		rddConsentPending: record.rddConsentPending,
+		conflict: record.conflict,
+		rubric: record.reason,
+		orchestratorSessionId: options.orchestratorSessionId ?? record.orchestratorSessionId,
+		action: params.action,
+		reason: params.reason,
+		nextStep: params.nextStep,
+		evidence: params.evidence,
+		recordedAtMs: options.nowMs,
+		timestamp: new Date(options.nowMs).toISOString(),
+	}
+	if (params.type === "escalate") {
+		decision.question = params.question
+		decision.alternatives = params.alternatives
+	}
+	const writer = acquireMonitorNoticeWriter(root, options.nowMs)
+	if (writer === undefined) {
+		throw new Error(`${RESOLVE_PR_DECISION_TOOL} · no disponible: otro escritor mantiene el almacén de avisos de PR`)
+	}
+	const resolved: ResolvedPrNoticeRecord = {
+		...record,
+		status: "resolved",
+		closedAtMs: options.nowMs,
+		decision,
+	}
+	const closed = appendPrEntry(root, resolved, {
+		expectedRevision: record.revision,
+		writer,
+		nowMs: options.nowMs,
+	})
+	if (!closed) {
+		throw new PrDecisionValidationError("el PR cambió mientras se registraba la decisión; leelo de nuevo e intentá otra vez")
+	}
+	return { record: { ...resolved, revision: (record.revision ?? 0) + 1 }, decision }
+}
+
+function normalizePrDecision(rawParams: unknown): NormalizedPrDecision {
+	if (rawParams === null || typeof rawParams !== "object" || Array.isArray(rawParams)) {
+		throw new PrDecisionValidationError("los parámetros deben ser un objeto")
+	}
+	const params = rawParams as Record<string, unknown>
+	const pr = prNumberOf(params.pr ?? params.prNumber ?? params.number ?? params.pullRequest)
+	if (pr === undefined) throw new PrDecisionValidationError("falta el número del PR (pr)")
+	const explicitType =
+		trimmedString(params.type) ??
+		trimmedString(params.decisionType) ??
+		trimmedString(params.kind) ??
+		trimmedString(params.decision)
+	const rawAction = trimmedString(params.action) ?? trimmedString(params.chosenAction) ?? trimmedString(params.accion)
+	const type = explicitType ?? (rawAction === "escalate" ? "escalate" : "action")
+	const escalate = type === "escalate" || rawAction === "escalate"
+	const action = rawAction ?? (escalate ? "escalate" : undefined)
+	if (action === undefined) throw new PrDecisionValidationError("falta la acción elegida (action)")
+	const reason = trimmedString(params.reason) ?? trimmedString(params.motivo)
+	if (reason === undefined) throw new PrDecisionValidationError("el motivo no puede estar vacío")
+	const evidence =
+		evidenceText(params.evidence) ?? evidenceText(params.observedEvidence) ?? evidenceText(params.evidencia)
+	if (evidence === undefined) {
+		throw new PrDecisionValidationError("la acción no se puede registrar sin evidencia de lo que ya se ejecutó")
+	}
+	const nextStep =
+		trimmedString(params.nextStep) ??
+		trimmedString(params.next_step) ??
+		trimmedString(params.siguientePaso) ??
+		""
+	if (escalate) {
+		const question = presentString(params.question) ?? presentString(params.pregunta)
+		if (question === undefined) {
+			throw new PrDecisionValidationError("una decisión escalate exige la pregunta tal como llegó")
+		}
+		const alternatives = alternativesList(params.alternatives) ?? alternativesList(params.alternativas)
+		if (alternatives === undefined) {
+			throw new PrDecisionValidationError("una decisión escalate exige las alternativas tal como llegaron")
+		}
+		return { pr, type: "escalate", action, reason, nextStep, evidence, question, alternatives }
+	}
+	return { pr, type, action, reason, nextStep, evidence }
+}
+
+function prNumberOf(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value
+	if (typeof value === "string") {
+		const match = /^#?(\d+)$/.exec(value.trim())
+		if (match !== null) {
+			const parsed = Number(match[1])
+			if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
+		}
+	}
+	return undefined
+}
+
+function trimmedString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const trimmed = value.trim()
+	return trimmed.length > 0 ? trimmed : undefined
+}
+
+function presentString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	return value.trim().length > 0 ? value : undefined
+}
+
+function alternativesList(value: unknown): unknown[] | undefined {
+	if (!Array.isArray(value) || value.length === 0) return undefined
+	for (const item of value) {
+		if (typeof item === "string") {
+			if (item.trim().length === 0) return undefined
+			continue
+		}
+		if (item !== null && typeof item === "object") {
+			const label = (item as Record<string, unknown>).label
+			if (typeof label === "string" && label.trim().length === 0) return undefined
+			continue
+		}
+		return undefined
+	}
+	return [...value]
+}
+
+function evidenceText(value: unknown): string | undefined {
+	if (typeof value === "string") return trimmedString(value)
+	if (Array.isArray(value)) {
+		const parts = value.flatMap((item) => {
+			if (typeof item === "string") {
+				const trimmed = item.trim()
+				return trimmed.length > 0 ? [trimmed] : []
+			}
+			if (item !== null && typeof item === "object") {
+				try {
+					return [JSON.stringify(item)]
+				} catch {
+					return []
+				}
+			}
+			return []
+		})
+		return parts.length > 0 ? parts.join("; ") : undefined
+	}
+	if (value !== null && typeof value === "object") {
+		try {
+			const serialized = JSON.stringify(value)
+			return serialized !== undefined && serialized !== "{}" ? serialized : undefined
+		} catch {
+			return undefined
+		}
+	}
+	return undefined
+}
+
 /** Records one delivery round and dead-letters any PR notice past the retry cap (S19). */
 export function deliverPrNoticeRecords(
 	root: string,

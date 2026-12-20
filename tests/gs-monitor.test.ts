@@ -249,7 +249,7 @@ test("the package manifest lists the aggregator, so installing the package loads
 	assert.equal(existsSync(new URL("../extensions/gs-monitor.ts", import.meta.url)), true)
 })
 
-test("the aggregator registers one command, keeps every alias, and registers only the resolveNotice tool", () => {
+test("the aggregator registers one command, keeps every alias, and registers the decision tools", () => {
 	const store = makeStore()
 	try {
 		const harness = activate({ store })
@@ -264,8 +264,8 @@ test("the aggregator registers one command, keeps every alias, and registers onl
 		)
 		assert.deepEqual(
 			harness.pi.used.filter((entry) => entry.startsWith("registerTool:")),
-			["registerTool:resolveNotice"],
-			"session-monitor registers the resolveNotice decision tool (S5)",
+			["registerTool:resolveNotice", "registerTool:resolvePrDecision"],
+			"session-monitor registers resolveNotice (S5) and pr-monitor registers resolvePrDecision (S22)",
 		)
 		// The only events are the session teardown plus the blocking-prompt lifecycle `session-monitor` announces and
 		// answers (S15-S20); the decision tool is the only tool surface.

@@ -39,8 +39,12 @@ import {
 	type MonitorTimers,
 } from "./lib/monitor.ts"
 import {
+	PR_RUBRIC,
+	PrDecisionValidationError,
 	prObservationOf,
+	resolvePrDecisionDecision,
 	resolvePrNoticeRoot,
+	RESOLVE_PR_DECISION_TOOL,
 	syncPrNoticeRecords,
 } from "./lib/pr-notice.ts"
 import {
@@ -169,6 +173,82 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 		return id === undefined || id.length === 0 ? undefined : id
 	}
 
+
+	// S5-S7 analogue for PRs: the orchestrator records its PR decision with a tool (S22).
+	if (typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: RESOLVE_PR_DECISION_TOOL,
+			label: "Resolver aviso de PR",
+			description:
+				"Registra la decisión del orquestador sobre un PR con aviso PENDIENTE y cierra su registro como resolved. " +
+				"Guarda PR, rama, head, checks, líneas cambiadas, revisión pedida, acción elegida, motivo (nombrando el paso de la rúbrica S23), " +
+				"siguiente paso, evidencia observada de lo ya ejecutado y marca de tiempo. Para una decisión humana usa type \"escalate\" " +
+				"con la pregunta y las alternativas tal como llegaron. Rechaza con error de validación un motivo vacío, un PR desconocido " +
+				"o una acción sin evidencia. Rúbrica de PR, en orden: " +
+				PR_RUBRIC.join("; ") +
+				".",
+			promptSnippet: "resolvePrDecision: registra la decisión que cierra un aviso pendiente de pull request",
+			promptGuidelines: [
+				"Llamá resolvePrDecision solo después de ejecutar la acción o de escalar al humano; incluí la evidencia exacta de la llamada hecha.",
+				"El motivo debe nombrar el paso de la rúbrica S23 que aplicó (1 actuar, 2 dividir, 3 escalar, 4 esperar, 5 cerrar).",
+				"Para escalar al humano usá type: \"escalate\" con question y alternatives tal como llegaron.",
+			],
+			parameters: {
+				type: "object",
+				additionalProperties: false,
+				required: ["pr", "reason", "evidence"],
+				properties: {
+					pr: { type: "number", description: "Número del pull request cuyo aviso pendiente se resuelve." },
+					type: {
+						type: "string",
+						enum: ["action", "escalate"],
+						description: "Tipo de decisión: action (acción ejecutada) o escalate (decisión humana).",
+					},
+					action: {
+						type: "string",
+						description: "Acción elegida y ya ejecutada sobre el PR: actuar, dividir en PRs encadenados, escalate u otra.",
+					},
+					reason: {
+						type: "string",
+						description: "Motivo de por qué es la mejor continuación; nombra el paso de la rúbrica S23 que aplicó.",
+					},
+					nextStep: { type: "string", description: "Siguiente paso concreto." },
+					evidence: {
+						type: "string",
+						description: "Evidencia observada de la llamada ya ejecutada o de la observación del PR.",
+					},
+					question: { type: "string", description: "Para type escalate: la pregunta tal como llegó." },
+					alternatives: {
+						type: "array",
+						items: { type: "string" },
+						description: "Para type escalate: las alternativas tal como llegaron.",
+					},
+				},
+			} as never,
+			async execute(_toolCallId, rawParams, _signal, _onUpdate, toolCtx) {
+				const own = ownSessionId((toolCtx ?? {}) as PrSessionContext)
+				try {
+					const outcome = resolvePrDecisionDecision(prNoticeRoot, rawParams, {
+						nowMs: now(),
+						orchestratorSessionId: own,
+					})
+					const decision = outcome.decision
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: `${RESOLVE_PR_DECISION_TOOL} · aviso del PR #${outcome.record.pr} resuelto como ${String(decision.type)} · acción: ${String(decision.action)}`,
+							},
+						],
+						details: { gsMonitor: { resolvedPr: outcome.record.pr, decision } },
+					}
+				} catch (error) {
+					if (error instanceof PrDecisionValidationError) throw error
+					throw new Error(`${COMMAND} · no disponible: ${RESOLVE_PR_DECISION_TOOL}: ${errorCause(error)}`)
+				}
+			},
+		})
+	}
 
 	// One code path per monitor: `/pr-monitor` and `/gs-monitor` drive this same pair.
 	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
