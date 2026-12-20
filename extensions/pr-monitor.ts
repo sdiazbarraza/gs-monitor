@@ -1,14 +1,29 @@
 /**
  * Pull Request Monitor extension
  *
- * `/pr-monitor on` shows the open pull requests of the Git repository of the current directory —
- * number, title and check state — refreshed every 60 s in the footer status line and as a widget above
- * the editor. `/pr-monitor off` stops the timer and clears both lines.
+ * `/pr-monitor on` watches the open pull requests of the Git repository of the current directory. It announces the
+ * list as a session message headed `[pr-monitor]` whenever the text changes, and — since S21 — keeps one durable
+ * record per watched PR with its branch, head, check state, changed line count, requested review and conflict state.
+ * The observation is renewable and the closure keeps the observed evidence.
  *
- * `gh pr list --json number,title,statusCheckRollup` runs per refresh with a timeout; nothing is
- * written to the repository. A missing `gh`, an unauthenticated `gh`, a directory that is not a Git
- * repository or an unexpected payload degrades to a single "no disponible" line carrying the cause,
- * with the monitor left active. Activation is per session and never persisted.
+ * ## Forced obligation for actionable PRs (S22-S23)
+ *
+ * Each record is classified by the PR rubric in priority order: red checks or conflict (`act`), more than 400 changed
+ * lines (`split`), requested review or pending RDD consent (`escalate`), running checks (`wait`, observation renewed
+ * without blocking), or nothing to do (the record closes with the observed evidence). While an actionable record
+ * addressed to this orchestrator session is pending, `before_agent_start` injects the reminder as hidden context
+ * (`display: false`) and `turn_end` continues the turn once with the same hidden reminder. The obligation ends with a
+ * valid `resolvePrDecision` call (action, reason, next step and evidence, or `type: "escalate"` with the question and
+ * alternatives as they arrived) or when the record dead-letters after the retry cap, which escalates visibly to the
+ * human. A rejected decision leaves the record untouched.
+ *
+ * ## Reading `gh` (S24)
+ *
+ * `gh pr list` state is cached in process memory for a TTL (`GS_MONITOR_GH_CACHE_TTL_MS`, default 60 s). The
+ * monitor only reads with `git` and `gh`; it never merges, comments, pushes or edits labels. A missing `gh`, an
+ * unauthenticated `gh`, a directory that is not a Git repository or an unexpected payload degrades to a single
+ * "no disponible" line carrying the cause, keeps existing PR records untouched and never breaks the session.
+ * Activation is per session and never persisted.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
@@ -17,10 +32,18 @@ import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
 import { defaultExec, type Exec } from "./lib/exec.ts"
 import {
 	createMonitor,
+	degradedLine,
+	errorCause,
 	type MonitorContext,
 	type MonitorTimers,
 } from "./lib/monitor.ts"
-import { loadPullRequests, PR_INTERVAL_MS } from "./lib/prs.ts"
+import {
+	createGhStateCache,
+	GH_CACHE_TTL_ENV,
+	GH_CACHE_TTL_MS,
+	loadPullRequestReport,
+	PR_INTERVAL_MS,
+} from "./lib/prs.ts"
 import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
 
 export const COMMAND = "pr-monitor"
@@ -33,15 +56,18 @@ export interface PrMonitorDeps {
 	env?: MonitorEnv
 	exec?: Exec
 	timers?: MonitorTimers
+	now?: () => number
 	/** The registry `/gs-monitor` drives; defaults to the process-wide one. */
 	registry?: MonitorRegistry
 }
-
 export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	const env = deps.env ?? process.env
 	const exec = deps.exec ?? defaultExec
+	const now = deps.now ?? (() => Date.now())
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, PR_INTERVAL_MS)
 	const registry = deps.registry ?? monitorRegistry
+	// S24: the gh state cache lives in process memory only, never written to disk.
+	const ghCache = createGhStateCache(readIntervalMs(env, GH_CACHE_TTL_ENV, GH_CACHE_TTL_MS))
 
 	// The last text announced; a refresh that repeats it sends nothing.
 	let announced: string | undefined
@@ -49,7 +75,22 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 		key: COMMAND,
 		intervalMs,
 		timers: deps.timers,
-		refresh: async (ctx) => loadPullRequests({ cwd: ctx.cwd, exec, command: COMMAND }),
+		refresh: async (ctx) => {
+			const nowMs = now()
+			try {
+				const report = await loadPullRequestReport({
+					cwd: ctx.cwd,
+					exec,
+					command: COMMAND,
+					cache: ghCache,
+					nowMs,
+				})
+				const lines = [...report.lines]
+				return lines
+			} catch (error) {
+				return [degradedLine(COMMAND, errorCause(error))]
+			}
+		},
 		deliver: (_ctx, lines) => {
 			const text = lines.join("\n")
 			if (text === announced) return
@@ -61,12 +102,13 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 		},
 	})
 
+
 	// One code path per monitor: `/pr-monitor` and `/gs-monitor` drive this same pair.
 	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Muestra los pull requests abiertos del repositorio del directorio actual con el estado de sus checks. Uso: /pr-monitor on|off.",
+			"Vigila los pull requests abiertos del repositorio del directorio actual: anuncia la lista cuando cambia y mantiene un registro por PR con rama, head, checks, líneas cambiadas y revisión pedida; mientras un PR esté accionable (checks rojos o conflicto, más de 400 líneas, revisión pedida o consentimiento RDD) re-inyecta el recordatorio oculto en cada turno y bloquea el cierre hasta resolvePrDecision o escalate; checks corriendo esperan sin bucle y nada que hacer cierra con evidencia. Uso: /pr-monitor on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
@@ -74,6 +116,7 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 				return
 			}
 			if (parsed.action === "on") {
+				announced = undefined
 				await registry.start(COMMAND, ctx)
 				ctx.ui.notify(`pr-monitor activado (refresco cada ${seconds(intervalMs)}).`, "info")
 				return

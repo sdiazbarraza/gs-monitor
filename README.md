@@ -12,7 +12,7 @@ Each monitor also keeps its own command, and both entry points drive the same mo
 | Monitor command | What it shows |
 |---|---|
 | `/session-monitor on` | Delivers each session's progress report to its orchestrator — current task, last observed step and whether it waits for a decision, once per state change — keeps one pending notice per session idle/stuck past the 5-minute threshold with bounded evidence (persona, session, worktree, tab, minutes, last step, issue number, branch, last commit, dirty count and last assistant line, degrading each failed read to `no disponible`), re-injects the required action (`herdr tab close <tab>`, `gs-tab <persona>` from that worktree, `orchestrator_send_message` with the pending work, the exact `resolveNotice` call, or the S14 subdivision order with an explicit TODO list and `subagent_run` when the session works on an issue and all its running subagents are idle/stopped) as hidden context (`display: false`) at the start of every orchestrator turn and blocks ending a turn while it is unresolved, closes a notice by recorded decision, as `auto-resolved` with observed evidence, or as `dead-letter` escalated to the human after the retry cap, and applies the orchestrator's reply to a blocking prompt through the terminal's keyboard transport. On screen only this session's pending-prompt mark and the `no disponible` lines |
-| `/pr-monitor on` | The open pull requests of the Git repository of the current directory — number, title and check state — announced as a session message headed `[pr-monitor]` whenever the list changes; it paints no status line and no widget |
+| `/pr-monitor on` | The open pull requests of the Git repository of the current directory — number, title, check state, branch, head, changed lines and requested review — announced as a session message headed `[pr-monitor]` whenever the list changes, with one durable record per PR, a mandatory hidden reminder and `turn_end` guard while any PR is actionable (red checks or conflict, >400 lines, requested review or pending RDD consent), `resolvePrDecision` to close it with action, reason, next step and evidence (or `escalate`), waiting checks renewed without looping, nothing-to-do closures with observed evidence, an in-memory TTL cache of `gh`, and dead-letter escalation to the human; it paints no status line and no widget |
 | `/subagent-watch on` | Which subagent tasks are still `running` without an observable change past the stall threshold, where each one stopped, and the exact `subagent_send_message` / `subagent_cancel` call the orchestrator has to run — delivered as hidden context (`display: false`), never painted in the window |
 | `/session-state on` | The state of every persona session of the store — its persona, project, worktree, recorded task, minutes without activity, phase — and, for a session waiting on a question, the question with its alternatives (or the defect that makes it unanswerable) |
 
@@ -232,24 +232,24 @@ session-monitor · respuesta no aplicada: la alternativa «Deploy to production�
 
 The keyboard transport is the one `prompt-autoanswer` uses, with the same precedence and the same 5 s timeout per command: herdr (`HERDR_PANE_ID`, `herdr pane read` / `herdr pane send-keys`) first, then kitty (`kitten @ get-text` / `kitten @ send-key`, only after `kitten @ ls` answers), then tmux (`TMUX_PANE`). The screen is read before every key, Enter is pressed only when a line starts with the prompt's arrow and carries the label, and `Down` is pressed at most three times. A label that is not on the screen means the prompt is not the one that was announced, so nothing is pressed.
 
-## What `pr-monitor` shows
+## What `pr-monitor` shows and obliges (S21-S24)
 
-Each refresh arrives as one session message, headed `[pr-monitor]`, and leaves nothing on screen:
+Each refresh announces the list as one session message, headed `[pr-monitor]`, and leaves nothing on screen:
 
 ```text
 [pr-monitor]
 
 pr-monitor · 2 pull requests abiertos
-#12 · Fix the flaky login test · checks: ok
-#13 · Add PR monitor · checks: pendiente
+#12 · Fix login · checks: ok · rama: feat/login · head: a1b2c3d · líneas cambiadas: 120 · revisión pedida: sí · revisión aprobada · mergeable: sí · sesión responsable: session:dona · aviso PENDIENTE: aprobado
+#13 · Red · checks: falla · rama: fix/ci · head: d4e5f6a · líneas cambiadas: 40 · revisión pedida: no · sin aprobación · no mergeable: falta label status:approved · sesión responsable: session:yoly · aviso PENDIENTE: CI en rojo
 ```
 
-A refresh whose text is identical to the last announcement sends nothing, so a stable list stays quiet; any change in the list, a check flipping state or a new pull request, is announced on the next refresh. `/pr-monitor off` stops the timer, and the next `/pr-monitor on` announces again from scratch.
+A refresh whose text is identical to the last announcement sends nothing, so a stable list stays quiet; any change in the list, a check flipping state, a new pull request or a changed head or line count is announced on the next refresh. `/pr-monitor off` stops the timer, and the next `/pr-monitor on` announces again from scratch.
 
-Each refresh runs one command:
+Each refresh runs one read-only command:
 
 ```bash
-gh pr list --json number,title,statusCheckRollup
+gh pr list --json number,title,headRefName,headRefOid,statusCheckRollup,additions,deletions,labels,reviewDecision,reviews,comments,reviewRequests,mergeable,mergeStateStatus
 ```
 
 `statusCheckRollup` is collapsed into one state per pull request:
@@ -460,6 +460,8 @@ Nothing here throws into the conversation. `subagent-watch` degrades the same wa
 | `GS_MONITOR_PROMPTS_DIR` | `<sessions root>/.gs-monitor/prompts` | Where the pending-prompt announcements are written and read |
 | `GS_MONITOR_PROGRESS_DIR` | `<sessions root>/.gs-monitor/progress` | Where the progress reports of the delegated sessions are written and read |
 | `GS_MONITOR_NOTICES_DIR` | `<sessions root>/.gs-monitor/notices` | Where the pending notices of stuck sessions are written and read |
+| `GS_MONITOR_PR_NOTICES_DIR` | `<notices root>/prs` | Where the per-PR notice records are written and read |
+| `GS_MONITOR_GH_CACHE_TTL_MS` | `60000` (60 s) | In-memory TTL of the parsed `gh` PR state cache used by `pr-monitor` |
 | `GS_MONITOR_NOTICE_MAX_RETRIES` | `3` | Retries after the initial delivery before a notice dead-letters and escalates to the human |
 | `GS_MONITOR_LEASE_TTL_MS` | `90000` (90 s) | TTL of a session liveness lease; a heartbeat not renewed within it stops being live |
 | `GS_MONITOR_GIT_CACHE_TTL_MS` | `60000` (60 s) | In-memory TTL of the per-session/worktree git evidence cache |
@@ -472,7 +474,7 @@ The sessions root is, in order of precedence: `GS_MONITOR_SESSIONS_DIR`, the par
 
 `session-state` reads the same sessions root as `session-monitor` (`GS_MONITOR_SESSIONS_DIR`, else `~/.gentle-shell/agent/sessions`) but always the whole store: it never narrows itself to the current project's folder or worktree.
 
-The prompt announcements live in `GS_MONITOR_PROMPTS_DIR` when set, else in `.gs-monitor/prompts` inside the sessions root the monitor already watches, the progress reports in `GS_MONITOR_PROGRESS_DIR`, else `.gs-monitor/progress` beside them, and the pending notices of stuck sessions in `GS_MONITOR_NOTICES_DIR`, else `.gs-monitor/notices` beside them. Those directories are invisible to both store scans (they only look at `*.jsonl` files), so the session store itself stays read-only; a prompt record is withdrawn when its prompt ends or its session shuts down, and an idle notice is cleared when its session advances or is relaunched, never merely aged out while the session remains stuck. Prompt/progress records left behind by a killed process are ignored after 30 minutes; idle notices for a closed session in a worktree with a newer live session are pruned.
+The prompt announcements live in `GS_MONITOR_PROMPTS_DIR` when set, else in `.gs-monitor/prompts` inside the sessions root the monitor already watches, the progress reports in `GS_MONITOR_PROGRESS_DIR`, else `.gs-monitor/progress` beside them, the pending notices of stuck sessions in `GS_MONITOR_NOTICES_DIR`, else `.gs-monitor/notices` beside them, and the per-PR notices in `GS_MONITOR_PR_NOTICES_DIR`, else `<notices root>/prs`. Those directories are invisible to both store scans (they only look at `*.jsonl` files), so the session store itself stays read-only; a prompt record is withdrawn when its prompt ends or its session shuts down, and an idle notice is cleared when its session advances or is relaunched, never merely aged out while the session remains stuck. Prompt/progress records left behind by a killed process are ignored after 30 minutes; idle notices for a closed session in a worktree with a newer live session are pruned.
 
 The subagent task store is `GS_MONITOR_SUBAGENT_TASKS_DIR` when set, else `$HOME/.gentle-shell/agent/gentle-agents/tasks`. Raising `GS_MONITOR_SUBAGENT_STALL_MS` also raises the wait the report names before `subagent_cancel`, because both are the same threshold.
 
@@ -535,6 +537,7 @@ gs-monitor/
 │   └── lib/
 │       ├── command.ts            on/off/usage grammar
 │       ├── decision.ts           resolveNotice validation, decision record and S12 rubric text
+│       ├── pr-notice.ts          per-PR records, rubric, resolvePrDecision and PR reminders
 │       ├── env.ts                environment overrides
 │       ├── exec.ts               bounded command runner (git, gh, kitten)
 │       ├── kitty.ts              kitten @ ls reader and kitty tab lines (kept as a library; no monitor paints them)

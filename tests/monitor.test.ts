@@ -271,7 +271,11 @@ test("/pr-monitor on renders the first refresh at once and schedules a 60 s refr
 	assert.equal(pi.messages.length, 1)
 	assert.equal(
 		pi.messages[0]?.message.content,
-		"[pr-monitor]\n\npr-monitor · 1 pull request abierto\n#1 · One · checks: ok",
+		"[pr-monitor]\n\npr-monitor · 1 pull request abierto\n" +
+			"#1 · One · checks: ok · rama: no disponible · head: no disponible · líneas cambiadas: 0 · revisión pedida: no · " +
+			"sin aprobación · no mergeable: falta label status:approved · " +
+			"ANOMALÍA BLOQUEANTE: falta label session:<name> (válidas: session:dona, session:yoly, session:polar, session:sombra, session:chongo) · " +
+			"aviso PENDIENTE: anomalía de sesión",
 	)
 	assert.equal(pi.messages[0]?.message.display, true)
 	assert.equal(timers.live().length, 1)
@@ -347,26 +351,40 @@ test("the pull request refresh picks up new output on the next tick", async () =
 	const timers = makeTimers()
 	const pi = makePi()
 	const calls: { command: string; args: string[] }[] = []
-	prMonitor(pi.api as never, { env: {}, exec: prExec(() => pullRequests, calls), timers: timers.timers })
+	const clock = { now: NOW }
+	prMonitor(pi.api as never, {
+		env: {},
+		exec: prExec(() => pullRequests, calls),
+		timers: timers.timers,
+		now: () => clock.now,
+	})
 	const ctx = makeContext(ui, REPO, join(REPO, ".sessions"))
 
 	await pi.run("pr-monitor", "on", ctx)
 	assert.equal(pi.messages.at(-1)?.message.content, "[pr-monitor]\n\npr-monitor · sin pull requests abiertos")
 
 	pullRequests = [{ number: 9, title: "Nine", statusCheckRollup: [{ status: "IN_PROGRESS" }] }]
+	clock.now += 120_000
 	await timers.tick()
 
 	assert.equal(
 		pi.messages.at(-1)?.message.content,
-		"[pr-monitor]\n\npr-monitor · 1 pull request abierto\n#9 · Nine · checks: pendiente",
+		"[pr-monitor]\n\npr-monitor · 1 pull request abierto\n" +
+			"#9 · Nine · checks: pendiente · rama: no disponible · head: no disponible · líneas cambiadas: 0 · revisión pedida: no · " +
+			"sin aprobación · no mergeable: falta label status:approved · " +
+			"ANOMALÍA BLOQUEANTE: falta label session:<name> (válidas: session:dona, session:yoly, session:polar, session:sombra, session:chongo) · " +
+			"aviso PENDIENTE: anomalía de sesión",
 	)
 	assert.equal(calls.filter((call) => call.command === "gh").length, 2)
 
 	// The same list on the next tick is already announced: no second message.
 	const announced = pi.messages.length
+	clock.now += 120_000
 	await timers.tick()
 	assert.equal(pi.messages.length, announced)
 	assert.equal(calls.filter((call) => call.command === "gh").length, 3)
+	assert.equal(ui.lastStatus("pr-monitor"), undefined)
+	assert.equal(ui.lastWidget("pr-monitor"), undefined)
 })
 
 test("/session-monitor off clears its timer and its status line", async () => {
@@ -520,6 +538,7 @@ test("a directory that is not a Git repository keeps pr-monitor active and repor
 
 	const content = pi.messages.at(-1)?.message.content
 	assert.match(content ?? "", /^\[pr-monitor\]\n\npr-monitor · no disponible: .*no es un repositorio Git/)
+	assert.equal(ui.lastStatus("pr-monitor"), undefined)
 	assert.equal(ui.lastWidget("pr-monitor"), undefined)
 	assert.equal(timers.live().length, 1)
 })
@@ -541,6 +560,7 @@ test("a failing gh keeps pr-monitor active and reports one line", async () => {
 		pi.messages.at(-1)?.message.content ?? "",
 		/^\[pr-monitor\]\n\npr-monitor · no disponible: gh pr list falló: HTTP 401/,
 	)
+	assert.equal(ui.lastStatus("pr-monitor"), undefined)
 	assert.equal(timers.live().length, 1)
 })
 
