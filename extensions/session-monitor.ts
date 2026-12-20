@@ -287,7 +287,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const failure = send({
 				customType: PROGRESS_MESSAGE_TYPE,
 				content: formatProgressMessage(record, COMMAND),
-				display: true,
+				display: false,
 				details: { gsMonitor: { sessionId: record.sessionId, orchestratorSessionId: own, signature: record.signature } },
 			})
 			if (failure !== undefined) {
@@ -310,7 +310,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const failure = send({
 				customType: PROMPT_MESSAGE_TYPE,
 				content: formatPromptMessage(announcement, COMMAND),
-				display: true,
+				display: false,
 				details: { gsMonitor: { sessionId: announcement.sessionId, orchestratorSessionId: own } },
 			})
 			if (failure !== undefined) {

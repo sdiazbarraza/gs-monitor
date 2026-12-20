@@ -102,15 +102,21 @@ interface RegisteredCommand {
 	handler(args: string, ctx: unknown): Promise<void> | void
 }
 
+interface SentMessage {
+	message: { customType?: string; content?: string; display?: boolean }
+	options?: unknown
+}
+
 /**
  * The stub Pi API. It exposes exactly what `ExtensionAPI` gives an extension for session control:
- * commands, events and the UI. It deliberately carries no subagent tool surface, so an extension that
- * tried to steer or cancel a subagent would throw here instead of passing.
+ * commands, events, the UI and the local message injection. It deliberately carries no subagent tool
+ * surface, so an extension that tried to steer or cancel a subagent would throw here instead of passing.
  */
 function makePi() {
 	const commands = new Map<string, RegisteredCommand>()
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>()
 	const used: string[] = []
+	const sent: SentMessage[] = []
 	const api = {
 		registerCommand(name: string, options: RegisteredCommand) {
 			used.push(`registerCommand:${name}`)
@@ -122,11 +128,15 @@ function makePi() {
 			registered.push(handler)
 			handlers.set(event, registered)
 		},
+		sendMessage(message: SentMessage["message"], options?: unknown) {
+			sent.push({ message, options })
+		},
 	}
 	return {
 		api,
 		commands,
 		used,
+		sent,
 		async run(name: string, args: string, ctx: unknown) {
 			const command = commands.get(name)
 			assert.ok(command, `${name} was not registered`)
@@ -136,6 +146,10 @@ function makePi() {
 			for (const handler of handlers.get(event) ?? []) await handler({ reason: "quit" }, ctx)
 		},
 	}
+}
+
+function bodyOf(message: SentMessage["message"]): string[] {
+	return String(message.content ?? "").split("\n")
 }
 
 function makeContext(ui: FakeUI) {
@@ -228,6 +242,7 @@ test("the extension registers one command and no subagent control surface", () =
 	assert.deepEqual([...pi.commands.keys()], [KEY])
 	// Only a command and the shutdown hook: it cannot and does not try to steer or cancel a subagent.
 	assert.deepEqual(pi.used, [`registerCommand:${KEY}`, "on:session_shutdown"])
+	assert.deepEqual(pi.sent, [])
 })
 
 test("`on` renders the stall report immediately from the task store", async () => {
@@ -247,21 +262,27 @@ test("`on` renders the stall report immediately from the task store", async () =
 		})
 		await pi.run(KEY, "on", makeContext(ui))
 
+		// S13: nothing is painted in the window; the report arrives as hidden context.
+		assert.equal(ui.lastStatus(KEY), undefined)
+		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(pi.sent.length, 1)
+		const message = pi.sent[0]?.message
+		assert.equal(message?.customType, "gs-monitor.subagent-watch")
+		assert.equal(message?.display, false)
+		const lines = bodyOf(message ?? {})
+		assert.equal(lines[0], "[subagent-watch]")
 		assert.equal(
-			ui.lastStatus(KEY),
+			lines[2],
 			"subagent-watch · 2 subagentes sin avance de 3 en ejecución · sin cancelar: lo decide el orquestador",
 		)
-		const widget = ui.lastWidget(KEY)
-		assert.ok(widget)
-		assert.equal(widget.length, 4)
 		assert.equal(
-			widget[0],
+			lines[3],
 			"mxe7vfrc-4-l416 · find galleries · 12 min sin avance · último paso: fetch_content · detenido dentro de la llamada «fetch_content»",
 		)
-		assert.match(widget[1], /^⇒ mxe7vfrc-4-l416: subagent_send_message\(\{task_id:"mxe7vfrc-4-l416", message:"…", urgent:true\}\)/)
-		assert.match(widget[1], /si sigue sin avance 5 min después, subagent_cancel\(\{task_id:"mxe7vfrc-4-l416"\}\)/)
-		assert.match(widget[2], /^mxe2q08q-3-vlc9 · restyle panel · 6 min sin avance · último paso: starting/)
-		assert.match(widget[3], /^⇒ mxe2q08q-3-vlc9: subagent_send_message/)
+		assert.match(lines[4], /^⇒ mxe7vfrc-4-l416: subagent_send_message\(\{task_id:"mxe7vfrc-4-l416", message:"…", urgent:true\}\)/)
+		assert.match(lines[4], /si sigue sin avance 5 min después, subagent_cancel\(\{task_id:"mxe7vfrc-4-l416"\}\)/)
+		assert.match(lines[5], /^mxe2q08q-3-vlc9 · restyle panel · 6 min sin avance · último paso: starting/)
+		assert.match(lines[6], /^⇒ mxe2q08q-3-vlc9: subagent_send_message/)
 		assert.equal(ui.notices.at(-1)?.message, "subagent-watch activado (umbral 5 min, refresco cada 30 s).")
 	} finally {
 		cleanup(store)
@@ -288,8 +309,13 @@ test("the refresh interval and the stall threshold are environment overrides in 
 
 		assert.equal(timers.list[0].ms, 5000)
 		assert.equal(timers.list[0].unrefed, true)
-		assert.equal(ui.lastStatus(KEY), "subagent-watch · 1 subagente sin avance de 1 en ejecución · sin cancelar: lo decide el orquestador")
-		assert.match(ui.lastWidget(KEY)?.[1] ?? "", /si sigue sin avance 1 min después/)
+		assert.equal(ui.lastStatus(KEY), undefined)
+		assert.equal(ui.lastWidget(KEY), undefined)
+		const message = pi.sent[0]?.message
+		assert.equal(message?.display, false)
+		const lines = bodyOf(message ?? {})
+		assert.equal(lines[2], "subagent-watch · 1 subagente sin avance de 1 en ejecución · sin cancelar: lo decide el orquestador")
+		assert.match(lines[4] ?? "", /si sigue sin avance 1 min después/)
 		assert.equal(ui.notices.at(-1)?.message, "subagent-watch activado (umbral 1 min, refresco cada 5 s).")
 	} finally {
 		cleanup(store)
@@ -305,13 +331,18 @@ test("the timer picks up a task that crosses the threshold after activation", as
 		const pi = makePi()
 		subagentWatch(pi.api as never, { env: { [SUBAGENT_TASKS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
-		assert.equal(ui.lastStatus(KEY), "subagent-watch · 1 subagente en ejecución, ninguno supera el umbral de 5 min")
+		assert.equal(ui.lastStatus(KEY), undefined)
+		assert.equal(bodyOf(pi.sent[0]?.message ?? {})[2], "subagent-watch · 1 subagente en ejecución, ninguno supera el umbral de 5 min")
 
 		store.write({ id: "mxe3", ageMs: 9 * MIN, lastStep: "bash", thread: [{ ...openTool, name: "bash" }] })
 		await timers.tick()
 
-		assert.equal(ui.lastStatus(KEY), "subagent-watch · 1 subagente sin avance de 1 en ejecución · sin cancelar: lo decide el orquestador")
-		assert.match(ui.lastWidget(KEY)?.[0] ?? "", /^mxe3 · .* 9 min sin avance · último paso: bash · detenido dentro de la llamada «bash»$/)
+		assert.equal(pi.sent.length, 2)
+		const latest = pi.sent.at(-1)?.message
+		assert.equal(latest?.display, false)
+		const lines = bodyOf(latest ?? {})
+		assert.equal(lines[2], "subagent-watch · 1 subagente sin avance de 1 en ejecución · sin cancelar: lo decide el orquestador")
+		assert.match(lines[3] ?? "", /^mxe3 · .* 9 min sin avance · último paso: bash · detenido dentro de la llamada «bash»$/)
 	} finally {
 		cleanup(store)
 	}
@@ -331,6 +362,7 @@ test("`off` clears both lines and leaves no live timer", async () => {
 		assert.equal(timers.live().length, 0)
 		assert.equal(ui.lastStatus(KEY), undefined)
 		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(pi.sent.length, 1)
 		assert.equal(ui.notices.at(-1)?.message, "subagent-watch desactivado.")
 	} finally {
 		cleanup(store)
@@ -347,6 +379,7 @@ test("no argument and an unknown argument print the usage and change nothing", a
 
 		await pi.run(KEY, "", makeContext(ui))
 		assert.equal(ui.statuses.length, 0)
+		assert.equal(pi.sent.length, 0)
 		assert.equal(timers.list.length, 0)
 		assert.equal(ui.notices.at(-1)?.message, 'Uso: /subagent-watch on|off — "on" activa el monitor y "off" lo desactiva.')
 		assert.equal(ui.notices.at(-1)?.level, "warning")
@@ -357,6 +390,7 @@ test("no argument and an unknown argument print the usage and change nothing", a
 			'Argumento desconocido "maybe". Uso: /subagent-watch on|off — "on" activa el monitor y "off" lo desactiva.',
 		)
 		assert.equal(ui.statuses.length, 0)
+		assert.equal(pi.sent.length, 0)
 	} finally {
 		cleanup(store)
 	}
@@ -372,8 +406,14 @@ test("a missing store degrades to one line with its cause and recovers on the ne
 		subagentWatch(pi.api as never, { env: { [SUBAGENT_TASKS_DIR_ENV]: root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
 
-		assert.equal(ui.lastStatus(KEY), `subagent-watch · no disponible: ENOENT: no such file or directory, scandir '${root}'`)
+		assert.equal(ui.lastStatus(KEY), undefined)
 		assert.equal(ui.lastWidget(KEY), undefined)
+		const degraded = pi.sent[0]?.message
+		assert.equal(degraded?.display, false)
+		assert.equal(
+			bodyOf(degraded ?? {})[2],
+			`subagent-watch · no disponible: ENOENT: no such file or directory, scandir '${root}'`,
+		)
 		assert.equal(timers.live().length, 1, "the monitor stays active after a degraded refresh")
 
 		mkdirSync(root, { recursive: true })
@@ -385,7 +425,13 @@ test("a missing store degrades to one line with its cause and recovers on the ne
 		utimesSync(moved, date, date)
 		await timers.tick()
 
-		assert.equal(ui.lastStatus(KEY), "subagent-watch · 1 subagente sin avance de 1 en ejecución · sin cancelar: lo decide el orquestador")
+		assert.equal(ui.lastStatus(KEY), undefined)
+		assert.equal(pi.sent.length, 2)
+		assert.equal(pi.sent.at(-1)?.message.display, false)
+		assert.equal(
+			bodyOf(pi.sent.at(-1)?.message ?? {})[2],
+			"subagent-watch · 1 subagente sin avance de 1 en ejecución · sin cancelar: lo decide el orquestador",
+		)
 	} finally {
 		cleanup(store)
 	}
@@ -401,7 +447,11 @@ test("an invalid task file degrades to one line that names the file", async () =
 		subagentWatch(pi.api as never, { env: { [SUBAGENT_TASKS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
 
-		assert.match(ui.lastStatus(KEY) ?? "", /^subagent-watch · no disponible: broken\.json: /)
+		assert.equal(ui.lastStatus(KEY), undefined)
+		assert.equal(ui.lastWidget(KEY), undefined)
+		const message = pi.sent.at(-1)?.message
+		assert.equal(message?.display, false)
+		assert.match(bodyOf(message ?? {})[2] ?? "", /^subagent-watch · no disponible: broken\.json: /)
 		assert.equal(timers.live().length, 1)
 	} finally {
 		cleanup(store)
@@ -422,6 +472,7 @@ test("`session_shutdown` stops the timer and clears the lines", async () => {
 		assert.equal(timers.live().length, 0)
 		assert.equal(ui.lastStatus(KEY), undefined)
 		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(pi.sent.length, 1)
 	} finally {
 		cleanup(store)
 	}
@@ -441,7 +492,10 @@ test("a full watch cycle leaves the task store byte for byte and timestamp for t
 		await timers.tick()
 
 		assert.deepEqual({ text: readFileSync(path, "utf8"), mtimeMs: statSync(path).mtimeMs }, before)
-		assert.match(ui.lastWidget(KEY)?.[0] ?? "", /20 min sin avance/)
+		assert.equal(ui.lastWidget(KEY), undefined)
+		const latest = pi.sent.at(-1)?.message
+		assert.equal(latest?.display, false)
+		assert.match(latest?.content ?? "", /20 min sin avance/)
 	} finally {
 		cleanup(store)
 	}
