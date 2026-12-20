@@ -421,7 +421,7 @@ test("a state change delivers exactly one progress report with the task, the las
 		const first = reports(harness.pi)
 		assert.equal(first.length, 1, `expected one report, got ${JSON.stringify(first)}`)
 		const report = first[0] ?? ""
-		assert.match(report, /^session-monitor · avance de ada · /)
+		assert.match(report, /^\[session-ada\]\n\nsession-monitor · avance de ada · /)
 		assert.match(report, /arreglar el login/)
 		assert.match(report, /último paso: edit/)
 		assert.match(report, /espera decisión: no/)
@@ -522,6 +522,132 @@ test("a session with no delegation has no orchestrator to report to", async () =
 		assert.deepEqual(reports(harness.pi), [])
 		assert.deepEqual(promptMessages(harness.pi), [])
 		assert.equal(existsSync(join(store.progress, `${CHILD}.json`)), false)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a tab session with no delegation reports to the orchestrator persona session of its project", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", name: "noticias", openTool: "edit" })
+		const orchestratorFile = join(store.sessions, PROJECT_FOLDER, `${ORCHESTRATOR}.jsonl`)
+		const orchestrator = [
+			{ type: "session", version: 3, id: ORCHESTRATOR, timestamp: new Date(NOW).toISOString(), cwd: CHILD_CWD },
+			{ type: "custom", customType: "pi-session-personas-gs.persona", data: { id: "orquestador" }, id: "e1", parentId: null },
+		]
+		writeFileSync(orchestratorFile, `${orchestrator.map((entry) => JSON.stringify(entry)).join("\n")}\n`)
+		utimesSync(orchestratorFile, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		const harness = await activate(store)
+
+		const report = reports(harness.pi)[0] ?? ""
+		assert.match(report, /^\[session-polar\]\n\n/)
+		assert.match(report, /avance de polar/)
+		assert.match(report, new RegExp(`sesión ${CHILD}`))
+		assert.equal(existsSync(join(store.progress, `${CHILD}.json`)), true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session idle past five minutes is still reported as stuck and asks whether to interrupt it", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", name: "tarea vieja", mtimeMs: NOW - 8 * 60_000 })
+		const orchestratorFile = join(store.sessions, PROJECT_FOLDER, `${ORCHESTRATOR}.jsonl`)
+		const orchestrator = [
+			{ type: "session", version: 3, id: ORCHESTRATOR, timestamp: new Date(NOW).toISOString(), cwd: CHILD_CWD },
+			{ type: "custom", customType: "pi-session-personas-gs.persona", data: { id: "orquestador" }, id: "e1", parentId: null },
+		]
+		writeFileSync(orchestratorFile, `${orchestrator.map((entry) => JSON.stringify(entry)).join("\n")}\n`)
+		utimesSync(orchestratorFile, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		const harness = await activate(store)
+
+		const first = reports(harness.pi)
+		assert.equal(first.length, 1, `expected the idle session to still be reported, got ${JSON.stringify(first)}`)
+		const report = first[0] ?? ""
+		assert.match(report, /avance de polar/)
+		assert.match(report, /evento: detenida/)
+		assert.match(report, /en idle/)
+		assert.match(report, /8 min sin avance/)
+		assert.match(report, /interrumpir/)
+		assert.equal(existsSync(join(store.progress, `${CHILD}.json`)), true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session stuck inside a call past the threshold is still reported and asks whether to interrupt it", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "build largo", openTool: "bash", mtimeMs: NOW - 8 * 60_000 })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+
+		const first = reports(harness.pi)
+		assert.equal(first.length, 1, `expected the stuck session to still be reported, got ${JSON.stringify(first)}`)
+		const report = first[0] ?? ""
+		assert.match(report, /evento: detenida/)
+		assert.match(report, /pegado dentro de una llamada/)
+		assert.match(report, /interrumpir/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an open gentle_review consent prompt reports the session as waiting for a decision and presses no key", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "revisión", openTool: "gentle_review" })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+
+		const first = reports(harness.pi)
+		assert.equal(first.length, 1)
+		assert.match(first[0] ?? "", /espera decisión: sí/)
+		assert.deepEqual(
+			harness.calls.filter((call) => call.args.includes("send-key") || call.args.includes("send-keys")),
+			[],
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("orchestrator-answerable blocking prompts are reported as waiting and never answered by the monitor", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "fuera del worktree", openTool: "read" })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const child = await activate(store, { sessionId: CHILD, file, extraEnv: { KITTY_WINDOW_ID: "8" } })
+		await child.pi.emit(
+			"ui_prompt_start",
+			{ type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "Allow access outside the session worktree?" },
+			child.ctx,
+		)
+		const keyCalls = (): ExecCall[] =>
+			child.calls.filter((call) => call.args.includes("send-key") || call.args.includes("send-keys"))
+		assert.deepEqual(keyCalls(), [])
+
+		const orchestrator = await activate(store)
+		const delivered = promptMessages(orchestrator.pi)
+		assert.equal(delivered.length, 1)
+		assert.match(delivered[0] ?? "", /Allow access outside the session worktree\?/)
+		assert.match(delivered[0] ?? "", /alternativas: 1 Yes · 2 No/)
+		assert.match(reports(orchestrator.pi).at(-1) ?? "", /espera decisión: sí/)
+
+		await child.pi.emit("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt" }, child.ctx)
+		child.clock.now = NOW + 30_000
+		await child.pi.emit(
+			"ui_prompt_start",
+			{ type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "Authorize foreign clone subagent" },
+			child.ctx,
+		)
+		const waiting = JSON.parse(readFileSync(join(store.progress, `${CHILD}.json`), "utf8")) as { waiting?: boolean }
+		assert.equal(waiting.waiting, true)
+		await orchestrator.timers.tick()
+		assert.match(promptMessages(orchestrator.pi).at(-1) ?? "", /Authorize foreign clone subagent/)
+		assert.deepEqual(keyCalls(), [])
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}

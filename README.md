@@ -69,7 +69,7 @@ The launch command is `bin/gs-tab` in this package; link or install it on `PATH`
 |---|---|
 | The footer status line | Only this session's pending-prompt mark — `session-monitor · prompt pendiente: custom · ¿Cómo publico? · alternativas: 1 Hacer push a main · 2 Abrir PR` — and the one-line `no disponible` degradations |
 | The widget above the editor | Only those same degradation lines; with nothing pending and no failure, nothing at all (the lines are cleared) |
-| The orchestrator's conversation | One progress report per delegated session per state change, and one announcement per pending prompt |
+| The orchestrator's conversation | One progress report per delegated session per state change, one obligation reminder per pending stuck notice on every orchestrator turn, and one announcement per pending prompt |
 
 The raw list this monitor used to paint inside every session — the `<project> · <hh:mm>` session lines and the `kitty · <tab> · activa|inactiva` tab lines — is gone (S21): the report is addressed to the orchestrator, which translates it for the human, so painting the same list in the session under watch only duplicated a report nobody acted on. With nothing to say the monitor paints nothing, so an idle cycle and `off` look the same on screen.
 
@@ -83,7 +83,8 @@ session-monitor · avance de ada · home-dona-Proyectos-alfa · tarea «arreglar
 
 - **The task** — the published `objective` (then `work.area: work.topic`, the current alias, the session name, the first user message), the same precedence the session report uses.
 - **The last observed step** — the tool call the session file records last: the open call while it is inside one, else the last answered call, else the `lastStep` of the subagent task record.
-- **Waits for a decision** — the session is blocked on a question with alternatives (`pendiente`) or on one that cannot be answered (`defecto`).
+- **Waits for a decision** — `espera decisión: sí` when the session is blocked on a question with alternatives (`pendiente`), on one that cannot be answered (`defecto`), or on any open blocking prompt, including the RDD review-consent select of an open `gentle_review` call and orchestrator-answerable prompts such as `Allow access outside the session worktree?` or `Authorize foreign clone subagent`. The monitor never answers those prompts by itself: it reports them and, for the RDD consent, keeps the human-only wording.
+- **Past the 5-minute threshold** — an idle or stuck session is never silently dropped: it stays in the report with `evento: detenida`, the report adds `pedido al orquestador: ¿interrumpir la sesión? sí o no`, and the monitor keeps one pending notice record for that session until it advances or is relaunched. The reminder is re-injected into the orchestrator on every turn with the exact action — `herdr tab close <tab>`, `gs-tab <persona>` from that worktree, `orchestrator_send_message` with the pending work — plus the bounded evidence the orchestrator needs to decide (issue number from the worktree path, branch, last commit, dirty count and last assistant line), and a turn-end guard continues the turn while the notice is unresolved. The monitor only reports and obliges; it never closes, kills, respawns or answers anything. The orchestrator decides what to interrupt and carries out the action.
 - **Persona, project, phase, minutes, cwd/worktree** — every figure computed here, from the store, never by hand (S22).
 - **Once per state change** — the record is rewritten only when the signature of that state changes (persona, project, task, last step, phase and the decision flag), so one change is one report. The minutes without progress and the file clock are deliberately outside the signature: they move on their own and would make every cycle a delivery.
 
@@ -102,7 +103,7 @@ Pi emits `ui_prompt_start` / `ui_prompt_end` around every blocking prompt (`ctx.
 session-monitor · prompt de 01a27171-0000-7000-8000-0000000000aa (custom): ¿Cómo publico? · alternativas: 1 Hacer push a main · 2 Abrir PR · 3 Cancelar
 ```
 
-- **The delivery** — the announcement is addressed to that session's orchestrator and reaches it as a custom message (`gs-monitor.prompt`), once per prompt: the same channel the progress report uses.
+- **The delivery** — the announcement is addressed to that session's orchestrator and reaches it as a custom message (`gs-monitor.prompt`), once per prompt: the same channel the progress report uses. Prompts the orchestrator may answer — like the outside-worktree confirmation `Allow access outside the session worktree?` or `Authorize foreign clone subagent` — are also reported as `espera decisión: sí` in the progress line; the monitor never answers them itself, it only reports and asks, and applies a key only when the orchestrator replies with an alternative.
 - **The mark** — while its own prompt is pending, the session's status line carries it, and the mark disappears when the prompt ends:
 
 ```text
@@ -119,7 +120,7 @@ The orchestrator replies through the inbound cross-session channel (a `custom`/`
 | Numbers one alternative but names a different one (`1 Abrir PR`) | Ambiguous, so no key is sent and the reply is reported as not applicable |
 | Names no offered alternative | No key is sent; the reply is reported as `respuesta no aplicable` with the alternatives that were offered |
 | Names an alternative that touches one of the six harness items | No key is sent; the alternatives are presented as they arrived and the human decides |
-| Answers an RDD review-consent prompt (`gentle-ai.review-integration.consent/*`, or the consent UI of an open `gentle_review` call) | Never announced as decidable and never answered: one line says it is an exclusive human decision |
+| Answers an RDD review-consent prompt (`gentle-ai.review-integration.consent/*`, or the consent UI of an open `gentle_review` call) | Never announced as decidable and never answered: one line keeps the human-only wording `decisión humana exclusiva de revisión RDD (S18)`, and the progress line marks `espera decisión: sí` |
 
 The high-risk gate is the harness list of S11: irreversible data, security, contracts others consume, concurrency, delivery or environment, and the absence of a test that would catch the regression. It is a **safety net, not a proof**: it judges the wording of an alternative, and no wording can prove what an option really does. Two independent term classes are scanned, both over the label **and** the description the ask tool recorded — `ask_user_choice` requires a description per option, so a short label like `Aplicar` is judged by its description (`borra la tabla users`, `vacía la tabla users`, `trunca la tabla de eventos`, `limpia la tabla users`, `wipe the users table`, `sobrescribe el archivo de configuración`):
 
@@ -137,7 +138,7 @@ The gate **fails closed**: a hit in either class refuses the answer and hands th
 session-monitor · respuesta no aplicada: la alternativa «Deploy to production» toca el riesgo alto 5 (entrega o entorno); alternativas: 1 Deploy to production · 2 Keep local — presentalas al humano tal como llegaron y esperá su respuesta; no se envía ninguna tecla
 ```
 
-The keyboard transport is the one `prompt-autoanswer` uses, with the same precedence and the same 5 s timeout per command: kitty (`kitten @ get-text` / `kitten @ send-key`, only after `kitten @ ls` answers), then herdr (`HERDR_PANE_ID`), then tmux (`TMUX_PANE`). The screen is read before every key, Enter is pressed only when a line starts with the prompt's arrow and carries the label, and `Down` is pressed at most three times. A label that is not on the screen means the prompt is not the one that was announced, so nothing is pressed.
+The keyboard transport is the one `prompt-autoanswer` uses, with the same precedence and the same 5 s timeout per command: herdr (`HERDR_PANE_ID`, `herdr pane read` / `herdr pane send-keys`) first, then kitty (`kitten @ get-text` / `kitten @ send-key`, only after `kitten @ ls` answers), then tmux (`TMUX_PANE`). The screen is read before every key, Enter is pressed only when a line starts with the prompt's arrow and carries the label, and `Down` is pressed at most three times. A label that is not on the screen means the prompt is not the one that was announced, so nothing is pressed.
 
 ## What `pr-monitor` shows
 
@@ -289,12 +290,12 @@ Keys go through `pi.exec` to the terminal that owns the session, with a 5 s time
 
 | Environment | Transport |
 |---|---|
+| `HERDR_PANE_ID` set | `herdr` (or the binary in `HERDR_BIN_PATH`): `herdr pane read` / `herdr pane send-keys` |
 | `KITTY_LISTEN_ON` and/or `KITTY_WINDOW_ID`, and `kitten @ ls` answers | `kitten @ get-text` / `kitten @ send-key` (kitty) |
-| `HERDR_PANE_ID` set | `herdr` (or the binary in `HERDR_BIN_PATH`) |
 | `TMUX_PANE` set | `tmux` |
 | none of the above | Nothing is pressed; one warning is notified |
 
-The kitty transport is chosen first, but **only when remote control answers**: the extension probes it with `kitten @ ls --output-format json`, and a kitty whose socket is missing or unreachable is skipped in favour of herdr or tmux. Screen capture is `kitten @ get-text --match id:$KITTY_WINDOW_ID` and keys are `kitten @ send-key --match id:$KITTY_WINDOW_ID Down|Enter`; `--to $KITTY_LISTEN_ON` selects the socket when kitty exports it. The same 15-line normalization and `→ Yes` check runs on the captured screen whatever the transport.
+herdr is chosen first when `HERDR_PANE_ID` is set, because its pane identity is explicit while kitty env is often inherited from the outer terminal a herdr pane lives in. The kitty transport is tried next, but **only when remote control answers**: the extension probes it with `kitten @ ls --output-format json`, and a kitty whose socket is missing or unreachable is skipped in favour of tmux. Screen capture is `kitten @ get-text --match id:$KITTY_WINDOW_ID` and keys are `kitten @ send-key --match id:$KITTY_WINDOW_ID Down|Enter`; `--to $KITTY_LISTEN_ON` selects the socket when kitty exports it. The same 15-line normalization and `→ Yes` check runs on the captured screen whatever the transport.
 
 When no transport answers, the extension notifies one line with the cause and presses nothing:
 
@@ -382,7 +383,7 @@ The subagent task store is `GS_MONITOR_SUBAGENT_TASKS_DIR` when set, else `$HOME
 - Gentle Shell, for `session-state`, writing its session store under `~/.gentle-shell/agent/sessions`, with the question tools `ask_user_choice` / `ask_user_question`. It only reads the store; the unchanged files are asserted by the tests.
 - The `pi-session-personas-gs` package for `session-state`: it appends the `pi-session-personas-gs.persona` entry that selects which sessions are reported, and sets the persona name as the session name.
 - kitty for the tab launcher and the kitty transport: `allow_remote_control yes` and `listen_on unix:/tmp/kitty-{USER}` in `kitty.conf`, plus `kitten` on `PATH`.
-- A fallback terminal multiplexer for `prompt-autoanswer` and for answering a prompt from `session-monitor` when kitty is not available: `herdr` (`HERDR_PANE_ID`) or `tmux` (`TMUX_PANE`). Without any transport both only notify a warning and press nothing.
+- A fallback terminal multiplexer for `prompt-autoanswer` and for answering a prompt from `session-monitor` when kitty is not available: `herdr` (`HERDR_PANE_ID`) or `tmux` (`TMUX_PANE`). Inside herdr `HERDR_PANE_ID` wins over an inherited kitty environment, and the screen is read with `herdr pane read`. Without any transport both only notify a warning and press nothing.
 
 ## Install
 
