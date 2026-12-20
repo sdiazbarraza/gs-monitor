@@ -279,6 +279,28 @@ A PR that disappears from `gh pr list` closes its pending record with `reason: "
 
 A failing check outranks a pending one, so a red pull request is never reported as merely running.
 
+### Mandatory decision on actionable PRs (S22)
+
+While an actionable PR record addressed to the orchestrator session is pending, `pr-monitor` re-injects the reminder at the start of every orchestrator turn (`before_agent_start`) as hidden context (`customType: gs-monitor.pr-notice`, `display: false`) and the `turn_end` guard appends the same hidden reminder and returns `continue: true`, exactly like the idle-notices guard. `wait` records do not block the turn, and neither does a `closed`, `resolved` or `dead-letter` record. The reminder names the exact call: `resolvePrDecision({ pr: <n>, ... })`.
+
+The package registers the `resolvePrDecision` tool (`extensions/pr-monitor.ts`, logic in `extensions/lib/pr-notice.ts`):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `pr` | yes | Number of the pending PR record to close |
+| `type` | no | `action` (default) or `escalate` (human decision) |
+| `action` | yes (except `escalate` defaults to `"escalate"`) | The action already executed: act on checks/conflict, split into chained PRs, escalate, etc. |
+| `reason` | yes | Why it is the best continuation; it must name the rubric step (S23) that applied |
+| `nextStep` | no | Concrete next step (stored; empty when omitted) |
+| `evidence` | yes | Observed evidence of what was already executed or observed |
+| `question`, `alternatives` | for `escalate` | The question and alternatives exactly as they arrived |
+
+A valid call closes the record as `status: "resolved"`, keeps the original observation fields and stores `closedAtMs` plus a `decision` object with schema `gs-monitor.pr-decision/v1`, `type`, `pr`, `repo`, `branch`, `head`, `checks`, `changedLines`, `reviewRequested`, `rddConsentPending`, `conflict`, `rubric`, `orchestratorSessionId`, `action`, `reason`, `nextStep`, `evidence`, `recordedAtMs` and ISO `timestamp` (and `question`/`alternatives` for `escalate`). Validation runs before any write: an empty reason, an unknown or already closed PR, an action without evidence, or an `escalate` without question or alternatives is rejected with `resolvePrDecision · error de validación: …`, and the stored record and its counters stay byte-for-byte intact. Once closed, nothing is re-injected for that observation and the turn closes. After the initial delivery plus `GS_MONITOR_NOTICE_MAX_RETRIES` retries without an ack, the record closes as `dead-letter`, the loop stops, and the monitor escalates one visible `pr-monitor · aviso de PR en dead-letter: …` line with its evidence to the human.
+
+### `gh` cache and degradation (S24)
+
+The parsed `gh` state is cached in process memory per directory for `GS_MONITOR_GH_CACHE_TTL_MS` (default 60 s), so repeated refreshes and turn boundaries inside the TTL do not spawn `git` or `gh` again; after the TTL it is read again, and the cache is never written to disk. Any `gh` or `git` failure (missing binary, unauthenticated, timeout, non-zero exit or unexpected output) degrades to one `pr-monitor · no disponible: <causa>` line, keeps the existing PR records untouched, keeps the monitor active and never breaks the session. The monitor never merges, comments, pushes or edits labels.
+
 ## What `subagent-watch` delivers
 
 The monitor reads the subagent task store — `~/.gentle-shell/agent/gentle-agents/tasks/*.json` — and delivers, as hidden session context (`customType: gs-monitor.subagent-watch`, `display: false`, S13), the tasks that are still `running` while nothing observable about them has changed for the stall threshold (5 minutes by default). Nothing is painted in the window; the model receives the report and the human sees no listing:

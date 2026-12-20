@@ -347,3 +347,82 @@ test("S21: each watched PR owns a record with branch, head, checks, changed line
 	}
 })
 
+test("S24: gh state is cached in memory with TTL and a gh failure degrades to no disponible with cause without touching records", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const calls: ExecCall[] = []
+		const prs = [
+			prPayload(20, {
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				additions: 50,
+				deletions: 0,
+			}),
+		]
+		let ghFailure: string | undefined
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		prMonitor(pi.api as never, {
+			env: {
+				GS_MONITOR_SESSIONS_DIR: store.sessions,
+				GS_MONITOR_NOTICES_DIR: store.notices,
+				GS_MONITOR_PR_NOTICES_DIR: store.prNotices,
+				GS_MONITOR_GH_CACHE_TTL_MS: "1000",
+			},
+			exec: ghExec(
+				() => prs,
+				calls,
+				() => ghFailure,
+			),
+			timers: timers.timers,
+			now: () => clock.now,
+		})
+		const ctx = sessionContext(ui, ORCHESTRATOR)
+		await pi.run("pr-monitor", "on", ctx)
+		const ghCalls = (): number => calls.filter((call) => call.command === "gh").length
+		assert.equal(ghCalls(), 1)
+
+		// Inside the TTL the cached gh state is reused: no second subprocess.
+		clock.now = NOW + 500
+		await timers.tick()
+		assert.equal(ghCalls(), 1)
+
+		// Past the TTL the state is read again.
+		clock.now = NOW + 1501
+		await timers.tick()
+		assert.equal(ghCalls(), 2)
+
+		// A gh failure degrades to one no disponible line with the cause and does not touch existing records.
+		const before = snapshotDirectory(store.prNotices)
+		ghFailure = "HTTP 500: boom"
+		clock.now = NOW + 5000
+		await timers.tick()
+		const report = pi.sent.filter((entry) => entry.message.customType === PR_MESSAGE_TYPE).at(-1)
+		assert.match(String(report?.message.content ?? ""), /^\[pr-monitor\]\n\npr-monitor · no disponible: gh pr list falló: HTTP 500: boom/)
+		assert.deepEqual(snapshotDirectory(store.prNotices), before)
+		assert.equal(timers.list.filter((handle) => !handle.cleared).length, 1)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("S21: a child session's pr-monitor addresses the orchestrator session", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const clock = { now: NOW }
+		const prs = [prPayload(31, { reviewDecision: "REVIEW_REQUIRED", additions: 50, deletions: 0 })]
+		const harness = await activate(store, () => prs, clock, { sessionId: CHILD })
+		const record = prRecord(store, 31)
+		assert.equal(record?.orchestratorSessionId, ORCHESTRATOR)
+		assert.equal(
+			harness.pi.sent.filter((entry) => entry.message.customType === PR_NOTICE_MESSAGE_TYPE).length,
+			0,
+			"the child session does not receive the orchestrator's hidden reminder",
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
