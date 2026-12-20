@@ -349,6 +349,195 @@ function prRecordBase(
 	}
 	return record
 }
+
+/**
+ * Reconciles the PR store with one observation round: publishes or renews pending records, closes records whose PR
+ * disappeared or has nothing to do with the observed evidence, and never reopens a resolved observation unchanged.
+ */
+export function syncPrNoticeRecords(
+	root: string,
+	observations: readonly PrObservation[],
+	orchestratorSessionId: string,
+	nowMs: number,
+): PrSyncResult {
+	const writer = acquireMonitorNoticeWriter(root, nowMs)
+	if (writer === undefined) {
+		const current = readPrNoticeRecords(root)
+		return {
+			records: current.records,
+			failures: [...current.failures, { scope: ".writer.json", cause: "otro escritor mantiene el almacén de avisos de PR" }],
+			closed: 0,
+		}
+	}
+	const stored = readStoredPrRecords(root)
+	const failures = [...stored.failures]
+	const latestByPr = new Map<number, StoredPrRecord>()
+	for (const record of stored.all) latestByPr.set(record.pr, record)
+	const observationByPr = new Map<number, PrObservation>()
+	for (const observation of observations) observationByPr.set(observation.pr, observation)
+	let closed = 0
+
+	// A pending PR that vanished from `gh pr list` closed (merged/closed) with its last observed evidence.
+	for (const [pr, latest] of latestByPr) {
+		if (latest.status !== "pending") continue
+		if (observationByPr.has(pr)) continue
+		const evidence = observationEvidence(latest, "desapareció de gh pr list: PR cerrado o fusionado", "disappeared")
+		try {
+			const ok = appendPrEntry(
+				root,
+				{
+					...latest,
+					status: "closed",
+					closedAtMs: nowMs,
+					reason: "disappeared",
+					evidence,
+				},
+				{ expectedRevision: latest.revision, writer, nowMs },
+			)
+			if (ok) {
+				closed += 1
+				latestByPr.set(pr, { ...latest, status: "closed", closedAtMs: nowMs, reason: "disappeared", evidence })
+			}
+		} catch (error) {
+			failures.push({ scope: prNoticeFileName(pr), cause: causeOf(error) })
+		}
+	}
+
+	const ordered = [...observationByPr.values()].sort((left, right) => left.pr - right.pr)
+	for (const observation of ordered) {
+		const rubric = classifyPullRequest(observation)
+		const previous = latestByPr.get(observation.pr)
+		const firstSeenAtMs = previous?.firstSeenAtMs ?? nowMs
+		if (rubric.category === "close") {
+			const evidence = observationEvidence(observation, rubric.reason, "closed")
+			try {
+				if (previous?.status === "pending") {
+					const closure: ClosedPrNoticeRecord = {
+						...prRecordBase(observation, orchestratorSessionId, rubric, nowMs, firstSeenAtMs, previous),
+						status: "closed",
+						closedAtMs: nowMs,
+						reason: "nothing-to-do",
+						evidence,
+					}
+					const ok = appendPrEntry(root, closure, { expectedRevision: previous.revision, writer, nowMs })
+					if (ok) {
+						closed += 1
+						latestByPr.set(observation.pr, closure)
+					}
+				} else if (
+					previous?.status === "closed" &&
+					previous.signature === rubric.signature &&
+					previous.reason === "nothing-to-do" &&
+					previous.orchestratorSessionId === orchestratorSessionId
+				) {
+					// Already closed with the same observed state: keep the closure without rewriting the log.
+				} else {
+					const closure: ClosedPrNoticeRecord = {
+						...prRecordBase(observation, orchestratorSessionId, rubric, nowMs, firstSeenAtMs, previous),
+						status: "closed",
+						closedAtMs: nowMs,
+						reason: "nothing-to-do",
+						evidence,
+					}
+					const ok = appendPrEntry(root, closure, { expectedRevision: previous?.revision ?? 0, writer, nowMs })
+					if (ok) latestByPr.set(observation.pr, closure)
+				}
+			} catch (error) {
+				failures.push({ scope: prNoticeFileName(observation.pr), cause: causeOf(error) })
+			}
+			continue
+		}
+
+		// S8/S22: an observation already resolved (or dead-lettered) does not block again until the PR changes.
+		if (
+			previous !== undefined &&
+			(previous.status === "resolved" || previous.status === "dead-letter") &&
+			previous.signature === rubric.signature
+		) {
+			continue
+		}
+
+		const pending = prRecordBase(observation, orchestratorSessionId, rubric, nowMs, firstSeenAtMs, previous)
+		try {
+			const expectedRevision = previous?.revision ?? 0
+			const ok = appendPrEntry(root, pending, { expectedRevision, writer, nowMs })
+			if (ok) latestByPr.set(observation.pr, { ...pending, revision: expectedRevision + 1 })
+		} catch (error) {
+			failures.push({ scope: prNoticeFileName(observation.pr), cause: causeOf(error) })
+		}
+	}
+
+	const after = readPrNoticeRecords(root)
+	return { records: after.records, failures: [...failures, ...after.failures], closed }
+}
+
+/** Every pending PR notice in the store, plus the unreadable logs as failures. */
+export function readPrNoticeRecords(root: string): PrNoticeScan {
+	const stored = readStoredPrRecords(root)
+	const records = stored.all
+		.filter((record): record is PendingPrNoticeRecord => record.status === "pending")
+		.sort((left, right) => left.pr - right.pr)
+	return { records, failures: stored.failures }
+}
+
+/** The pending actionable PR notices addressed to one orchestrator session. */
+export function actionablePrNoticesFor(records: readonly PendingPrNoticeRecord[], orchestratorSessionId: string): PendingPrNoticeRecord[] {
+	return records
+		.filter((record) => record.actionable && record.orchestratorSessionId === orchestratorSessionId)
+		.sort((left, right) => left.pr - right.pr)
+}
+/** Records one delivery round and dead-letters any PR notice past the retry cap (S19). */
+export function deliverPrNoticeRecords(
+	root: string,
+	notices: readonly PendingPrNoticeRecord[],
+	nowMs: number,
+	maxRetries: number,
+): { delivered: PendingPrNoticeRecord[]; deadLettered: DeadLetteredPrNoticeRecord[] } {
+	const delivered: PendingPrNoticeRecord[] = []
+	const deadLettered: DeadLetteredPrNoticeRecord[] = []
+	const writer = acquireMonitorNoticeWriter(root, nowMs)
+	if (writer === undefined) return { delivered, deadLettered }
+	for (const notice of notices) {
+		const attempts = notice.deliveryAttempts ?? 0
+		if (attempts > maxRetries) {
+			const evidence: DeadLetterPrEvidence = {
+				...observationEvidence(notice, notice.reason, "dead-letter"),
+				attempts,
+			}
+			const closure: DeadLetteredPrNoticeRecord = {
+				...notice,
+				status: "dead-letter",
+				closedAtMs: nowMs,
+				reason: "retry-cap",
+				escalatedToHuman: true,
+				evidence,
+			}
+			try {
+				const closed = appendPrEntry(root, closure, {
+					expectedRevision: notice.revision,
+					writer,
+					nowMs,
+				})
+				if (closed) deadLettered.push({ ...closure, revision: (notice.revision ?? 0) + 1 })
+			} catch {
+				// The store failure is reported by the caller's read path; the turn is never hung here.
+			}
+			continue
+		}
+		const updated: PendingPrNoticeRecord = { ...notice, deliveryAttempts: attempts + 1, lastDeliveredAtMs: nowMs }
+		try {
+			const written = appendPrEntry(root, updated, {
+				expectedRevision: notice.revision,
+				writer,
+				nowMs,
+			})
+			if (written) delivered.push({ ...updated, revision: (notice.revision ?? 0) + 1 })
+		} catch {
+			// Same as above: never throw out of the turn boundary.
+		}
+	}
+	return { delivered, deadLettered }
+}
 interface StoredPrRead {
 	all: StoredPrRecord[]
 	failures: PrNoticeFailure[]
@@ -376,6 +565,125 @@ function readStoredPrRecords(root: string): StoredPrRead {
 		}
 	}
 	return { all, failures }
+}
+
+function loadPrLog(file: string): StoredPrRecord[] {
+	const entries: StoredPrRecord[] = []
+	for (const line of readFileSync(file, "utf8").split("\n")) {
+		const trimmed = line.trim()
+		if (trimmed.length === 0) continue
+		const raw = JSON.parse(trimmed) as unknown
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("entrada ilegible")
+		const record = parseStoredPrRecord(raw as Record<string, unknown>)
+		if (record === undefined) throw new Error("entrada ilegible")
+		entries.push(record)
+	}
+	if (entries.length === 0) throw new Error("log de PR vacío")
+	return entries
+}
+
+function parseStoredPrRecord(record: Record<string, unknown>): StoredPrRecord | undefined {
+	if (record.schema !== PR_NOTICE_SCHEMA) return undefined
+	const status = record.status
+	if (status !== "pending" && status !== "closed" && status !== "resolved" && status !== "dead-letter") return undefined
+	const pr = record.pr
+	if (typeof pr !== "number" || !Number.isSafeInteger(pr) || pr <= 0) return undefined
+	const textField = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
+	const branch = textField(record.branch)
+	const head = textField(record.head)
+	const repo = textField(record.repo)
+	const orchestratorSessionId = textField(record.orchestratorSessionId)
+	const signature = textField(record.signature)
+	const category = record.category
+	const checks = record.checks
+	const title = textField(record.title) ?? ""
+	if (
+		branch === undefined ||
+		head === undefined ||
+		repo === undefined ||
+		orchestratorSessionId === undefined ||
+		signature === undefined ||
+		(category !== "act" && category !== "split" && category !== "escalate" && category !== "wait" && category !== "close") ||
+		(checks !== "ok" && checks !== "pendiente" && checks !== "falla" && checks !== "sin checks")
+	) {
+		return undefined
+	}
+	const changedLines = record.changedLines
+	if (typeof changedLines !== "number" || !Number.isFinite(changedLines) || changedLines < 0) return undefined
+	const firstSeenAtMs = record.firstSeenAtMs
+	const updatedAtMs = record.updatedAtMs
+	const observedAtMs = record.observedAtMs
+	if (
+		typeof firstSeenAtMs !== "number" ||
+		typeof updatedAtMs !== "number" ||
+		typeof observedAtMs !== "number" ||
+		!Number.isFinite(firstSeenAtMs) ||
+		!Number.isFinite(updatedAtMs) ||
+		!Number.isFinite(observedAtMs)
+	) {
+		return undefined
+	}
+	const base = {
+		schema: PR_NOTICE_SCHEMA,
+		pr,
+		title,
+		repo,
+		branch,
+		head,
+		checks,
+		changedLines: Math.floor(changedLines),
+		reviewRequested: record.reviewRequested === true,
+		rddConsentPending: record.rddConsentPending === true,
+		conflict: record.conflict === true,
+		category,
+		actionable: record.actionable === true,
+		step: typeof record.step === "number" && Number.isFinite(record.step) ? Math.floor(record.step) : 5,
+		reason: textField(record.reason) ?? "",
+		signature,
+		orchestratorSessionId,
+		firstSeenAtMs,
+		updatedAtMs,
+		observedAtMs,
+	} as Omit<PendingPrNoticeRecord, "status">
+	if (typeof record.deliveryAttempts === "number" && Number.isFinite(record.deliveryAttempts)) {
+		base.deliveryAttempts = Math.max(0, Math.floor(record.deliveryAttempts))
+	}
+	if (typeof record.lastDeliveredAtMs === "number" && Number.isFinite(record.lastDeliveredAtMs)) {
+		base.lastDeliveredAtMs = record.lastDeliveredAtMs
+	}
+	if (typeof record.revision === "number" && Number.isSafeInteger(record.revision) && record.revision > 0) {
+		base.revision = record.revision
+	}
+	if (status === "pending") return { ...base, status: "pending" }
+	const closedAtMs = record.closedAtMs
+	if (typeof closedAtMs !== "number" || !Number.isFinite(closedAtMs)) return undefined
+	if (status === "resolved") {
+		const decision = record.decision
+		if (decision === null || typeof decision !== "object" || Array.isArray(decision)) return undefined
+		return { ...base, status: "resolved", closedAtMs, decision: decision as Record<string, unknown> }
+	}
+	const evidence = record.evidence
+	if (evidence === null || typeof evidence !== "object" || Array.isArray(evidence)) return undefined
+	if (status === "closed") {
+		const reason = record.reason
+		if (reason !== "nothing-to-do" && reason !== "disappeared") return undefined
+		return {
+			...base,
+			status: "closed",
+			closedAtMs,
+			reason,
+			evidence: evidence as PrObservationEvidence,
+		}
+	}
+	if (record.reason !== "retry-cap" || record.escalatedToHuman !== true) return undefined
+	return {
+		...base,
+		status: "dead-letter",
+		closedAtMs,
+		reason: "retry-cap",
+		escalatedToHuman: true,
+		evidence: evidence as DeadLetterPrEvidence,
+	}
 }
 
 function appendPrEntry(root: string, record: StoredPrRecord, options: PrWriteOptions): boolean {
