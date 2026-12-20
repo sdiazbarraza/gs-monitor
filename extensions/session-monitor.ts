@@ -23,7 +23,9 @@
  * progress record — the S8/S13/S14 fields (persona, project, current task, phase, minutes without progress,
  * cwd/worktree), the last observed step and whether the session waits for a decision — into a shared store
  * (`lib/session-progress.ts`). The record is rewritten only when that state changes, so one state change is one
- * report. The monitor running inside the orchestrator session delivers the records addressed to it with
+ * report. A session idle or stuck past the threshold is never silently dropped: it stays in the report as `detenida`
+ * and the report asks the orchestrator whether to interrupt it. The monitor never closes, kills or respawns a
+ * session; it only reports and asks. The monitor running inside the orchestrator session delivers the records addressed to it with
  * `pi.sendMessage`, the one message-injection API `ExtensionAPI` gives an extension
  * (`dist/core/extensions/types.d.ts:1312`); the type is `gs-monitor.progress` and it never forces a turn. Pending
  * prompt announcements (S15) travel the same way, addressed to the same orchestrator.
@@ -40,11 +42,14 @@
  * the session file already recorded, and the mark appears on this session's status line until `ui_prompt_end`.
  * An orchestrator reply that names an alternative arrives through the inbound cross-session channel
  * (`custom`/`gentle-agents.orchestrator-message`, `extensions/gentle-agents.ts:1102`) and is applied with the
- * available keyboard transport — kitty, herdr, tmux, in that order (`lib/prompt-keys.ts`). A reply naming no offered
+ * available keyboard transport — herdr, kitty, tmux, in that order (`lib/prompt-keys.ts`). A reply naming no offered
  * alternative presses nothing (S16); an alternative touching one of the six high-risk items is never applied and
  * waits for the human (S17); an RDD review-consent prompt is a human decision and is never answered (S18); no
  * transport, an unreadable prompt, an unreadable store or an unwritable record store each degrade to one line with
- * the cause and the monitor keeps running (S19).
+ * the cause and the monitor keeps running (S19). Any other blocking prompt — including the outside-worktree
+ * confirmation and the foreign clone subagent authorization — is reported to the orchestrator as `espera decisión:
+ * sí` and never answered by the monitor on its own; the orchestrator decides, and a key is pressed only when its reply
+ * names an alternative.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
@@ -71,6 +76,7 @@ import {
 	orchestratorReplyText,
 	parsePromptAnnouncements,
 	pendingMarkLine,
+	PROMPT_ANNOUNCEMENT_MAX_AGE_MS,
 	PROMPT_MESSAGE_TYPE,
 	promptRecordsFor,
 	resolvePromptWatchRoot,
@@ -85,6 +91,7 @@ import {
 	progressRecordOf,
 	progressStateOf,
 	PROGRESS_MESSAGE_TYPE,
+	pruneProgressRecords,
 	publishProgressRecord,
 	readProgressRecords,
 	recordsFor,
@@ -93,16 +100,44 @@ import {
 } from "./lib/session-progress.ts"
 import {
 	createSessionStateReader,
+	liveSessionIds,
 	readOpenSessionPrompt,
 	SESSION_STATE_INTERVAL_MS,
 	SESSION_STATE_STALL_ENV,
 	SESSION_STATE_STALL_MS,
+	type SessionState,
+	type SessionStateScan,
 } from "./lib/session-state.ts"
 import { resolveSessionsRoot } from "./lib/sessions.ts"
 import { readSubagentTasks, resolveSubagentTasksRoot } from "./lib/subagent-tasks.ts"
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
+
+/** The persona whose session orchestrates the team: the reports of the other personas of its project go to it. */
+export const ORCHESTRATOR_PERSONA = "orquestador"
+
+/**
+ * The recipient of a session that no subagent delegation names: the orchestrating persona session of the same
+ * project folder, the most recently active one when several exist. Sessions opened from a terminal tab are never
+ * subagent children, so this is their route to the orchestrator; the orchestrator's own session reports to nobody.
+ */
+/**
+ * The recipient of a session that no subagent delegation names: the most recently active session carrying the
+ * orchestrating persona. Sessions opened from a terminal tab (gs-tab) are never subagent children, so this is their
+ * route to the orchestrator, whichever checkout they run in; the orchestrator's own session reports to nobody.
+ */
+export function orchestratorOf(sessions: SessionState[], session: SessionState): string | undefined {
+	if (session.persona === ORCHESTRATOR_PERSONA) return undefined
+	let chosen: SessionState | undefined
+	for (const candidate of sessions) {
+		if (candidate.persona !== ORCHESTRATOR_PERSONA) continue
+		if (candidate.sessionId === session.sessionId) continue
+		// Session ids order by creation time: the newest orchestrator session is the one the human opened last.
+		if (chosen === undefined || candidate.sessionId > chosen.sessionId) chosen = candidate
+	}
+	return chosen?.sessionId
+}
 
 export interface SessionMonitorDeps {
 	env?: MonitorEnv
@@ -183,11 +218,32 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
 
+			// Every open blocking prompt, announced by its own session, makes that session wait for a decision.
+			const openPrompts = new Set<string>()
+			try {
+				for (const announcement of parsePromptAnnouncements(promptRoot).announcements) {
+					if (nowMs - announcement.announcedAtMs < PROMPT_ANNOUNCEMENT_MAX_AGE_MS) openPrompts.add(announcement.sessionId)
+				}
+			} catch {
+				// An unreadable prompt store degrades through the delivery path; it never stops the progress report.
+			}
+
+			const liveIds = liveSessionIds(scan.sessions)
+			try {
+				pruneProgressRecords(progressRoot, liveIds)
+			} catch (error) {
+				lines.push(degradedLine(COMMAND, errorCause(error)))
+			}
 			try {
 				for (const session of scan.sessions) {
+					// A closed/relaunched session in a worktree that already has a newer live session is a ghost.
+					if (!liveIds.has(session.sessionId)) continue
 					const delegation = delegationOf(session, delegations)
-					if (delegation === undefined) continue
-					publishProgressRecord(progressRoot, progressRecordOf(progressStateOf(session, delegation), delegation, nowMs))
+					const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
+					if (orchestratorSessionId === undefined) continue
+					const recipient: Delegation = delegation === undefined ? { orchestratorSessionId } : { ...delegation, orchestratorSessionId }
+					const state = progressStateOf(session, recipient, { openPrompt: openPrompts.has(session.sessionId) })
+					publishProgressRecord(progressRoot, progressRecordOf(state, recipient, nowMs))
 				}
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
@@ -301,6 +357,23 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	// One code path per monitor: `/session-monitor` and `/gs-monitor` drive this same pair.
 	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
 
+	/**
+	 * The recipient of a prompt announcement: the delegated orchestrator, or the orchestrating session of this
+	 * session's project when no subagent delegation names one (a session opened from a tab).
+	 */
+	function orchestratorFor(ctx: SessionContext, ownId: string | undefined): string | undefined {
+		const delegation = delegationOfSession(ctx)
+		if (delegation !== undefined) return delegation.orchestratorSessionId
+		if (ownId === undefined) return undefined
+		try {
+			const scan = reader.scan(sessionsRoot, { nowMs: now(), thresholdMs })
+			const self = scan.sessions.find((session) => session.sessionId === ownId)
+			return self === undefined ? undefined : orchestratorOf(scan.sessions, self)
+		} catch {
+			return undefined
+		}
+	}
+
 	pi.on("ui_prompt_start", async (event: PromptEvent, ctx: SessionContext) => {
 		try {
 			// The prompt watch is part of the activation: `/session-monitor off` announces nothing and presses nothing.
@@ -311,7 +384,6 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const open = readOpenSessionPrompt(ctx.sessionManager?.getSessionFile?.())
 			// S19: an unreadable session file costs the alternatives, never the announcement, the mark or the session.
 			if (open.cause !== undefined) notify(ctx, degradedLine(COMMAND, open.cause), "warning")
-			const delegation = delegationOfSession(ctx)
 			const announcement = announcementOf({
 				sessionId: sessionId ?? open.prompt?.sessionId ?? "sesión sin id",
 				persona: open.prompt?.persona,
@@ -319,7 +391,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				title: typeof event.title === "string" ? event.title : "",
 				openTool: open.prompt?.openTool,
 				openAsk: open.prompt?.openAsk,
-				orchestratorSessionId: delegation?.orchestratorSessionId,
+				orchestratorSessionId: orchestratorFor(ctx, sessionId),
 				nowMs: now(),
 			})
 			pending = announcement
