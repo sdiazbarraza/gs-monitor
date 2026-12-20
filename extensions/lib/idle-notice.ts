@@ -623,3 +623,397 @@ function latestStoredRecord(file: string): StoredNoticeRecord | undefined {
 	}
 }
 
+/** Appends one revision to a session log with compare-and-swap, fencing and bounded compaction (S16, S18). */
+function appendNoticeEntry(root: string, record: StoredNoticeRecord, options: NoticeWriteOptions): boolean {
+	mkdirSync(root, { recursive: true, mode: 0o700 })
+	if (options.writer !== undefined) {
+		const nowMs = options.nowMs ?? options.writer.heartbeatAtMs
+		if (!verifyNoticeWriter(root, options.writer, nowMs)) {
+			throw new Error("escritura rechazada: fencing del almacén de avisos vencido o reemplazado")
+		}
+	}
+	const file = noticePath(root, record.sessionId)
+	let entries: StoredNoticeRecord[] = []
+	try {
+		entries = [...loadNoticeLog(file)]
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+	}
+	const current = entries.at(-1)
+	const currentRevision = current?.revision ?? 0
+	if (options.expectedRevision !== undefined && options.expectedRevision !== currentRevision) return false
+	if (
+		current !== undefined &&
+		(current.status === "resolved" || current.status === "dead-letter") &&
+		record.status === "pending"
+	) {
+		return false
+	}
+	const next: StoredNoticeRecord = { ...record, revision: currentRevision + 1 }
+	entries.push(next)
+	if (entries.length > NOTICE_LOG_MAX_ENTRIES) entries = entries.slice(-NOTICE_LOG_KEEP_ENTRIES)
+	writeNoticeLogAtomic(file, entries)
+	return true
+}
+
+function writeNoticeLogAtomic(file: string, entries: readonly StoredNoticeRecord[]): void {
+	const content = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`
+	writeFileAtomicSync(file, content, 0o600)
+	const stat = statSync(file)
+	NOTICE_LOG_CACHE.set(file, {
+		ino: stat.ino,
+		size: stat.size,
+		mtimeMs: stat.mtimeMs,
+		entries: [...entries],
+	})
+}
+
+/** Crash-consistent write: temporary file, fsync and atomic rename, never writing the destination in place (S17). */
+export function writeFileAtomicSync(target: string, content: string, mode = 0o600): void {
+	const temp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+	let fd: number | undefined
+	try {
+		fd = openSync(temp, "wx", mode)
+		const data = Buffer.from(content, "utf8")
+		let offset = 0
+		while (offset < data.length) offset += writeSync(fd, data, offset, data.length - offset)
+		fsyncSync(fd)
+		closeSync(fd)
+		fd = undefined
+		renameSync(temp, target)
+		try {
+			const dirFd = openSync(dirname(target), "r")
+			try {
+				fsyncSync(dirFd)
+			} finally {
+				closeSync(dirFd)
+			}
+		} catch {
+			// Directory fsync is best-effort on platforms that do not support it.
+		}
+	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd)
+			} catch {
+				// Ignore cleanup failures while surfacing the original error.
+			}
+		}
+		try {
+			if (existsSync(temp)) unlinkSync(temp)
+		} catch {
+			// Same as above: never hide the failure that aborted the write.
+		}
+		throw error
+	}
+}
+
+/** Writes or renews the liveness lease of one session with heartbeat and TTL (S15). */
+export function heartbeatSessionLease(
+	root: string,
+	sessionId: string,
+	nowMs: number,
+	ttlMs = NOTICE_LEASE_TTL_MS,
+): SessionLease {
+	const lease: SessionLease = {
+		schema: NOTICE_LEASE_SCHEMA,
+		sessionId,
+		heartbeatAtMs: nowMs,
+		ttlMs,
+		expiresAtMs: nowMs + ttlMs,
+	}
+	const dir = join(root, ".leases")
+	mkdirSync(dir, { recursive: true, mode: 0o700 })
+	writeFileAtomicSync(leasePath(root, sessionId), `${JSON.stringify(lease)}\n`, 0o600)
+	return lease
+}
+
+/** Reads one session lease; an absent or unreadable lease is not live. */
+export function readSessionLease(root: string, sessionId: string): SessionLease | undefined {
+	return readSessionLeases(root).get(sessionId)
+}
+
+/** Reads every valid session lease in the store. */
+export function readSessionLeases(root: string): Map<string, SessionLease> {
+	const leases = new Map<string, SessionLease>()
+	let names: string[]
+	try {
+		names = readdirSync(join(root, ".leases"))
+	} catch {
+		return leases
+	}
+	for (const name of names.filter((entry) => entry.endsWith(LEASE_SUFFIX))) {
+		try {
+			const parsed = JSON.parse(readFileSync(join(root, ".leases", name), "utf8")) as Record<string, unknown>
+			if (parsed.schema !== NOTICE_LEASE_SCHEMA) continue
+			const sessionId = text(parsed.sessionId)
+			const heartbeatAtMs = parsed.heartbeatAtMs
+			const ttlMs = parsed.ttlMs
+			const expiresAtMs = parsed.expiresAtMs
+			if (
+				sessionId === undefined ||
+				typeof heartbeatAtMs !== "number" ||
+				!Number.isFinite(heartbeatAtMs) ||
+				typeof ttlMs !== "number" ||
+				!Number.isFinite(ttlMs) ||
+				typeof expiresAtMs !== "number" ||
+				!Number.isFinite(expiresAtMs)
+			) {
+				continue
+			}
+			leases.set(sessionId, { schema: NOTICE_LEASE_SCHEMA, sessionId, heartbeatAtMs, ttlMs, expiresAtMs })
+		} catch {
+			// An unreadable lease is treated as expired, never as live.
+		}
+	}
+	return leases
+}
+
+/** Whether a lease is still live at `nowMs`: liveness expires with its TTL, never inferred from file existence. */
+export function isLeaseLive(lease: SessionLease | undefined, nowMs: number): boolean {
+	if (lease === undefined) return false
+	return Number.isFinite(lease.expiresAtMs) && nowMs < lease.expiresAtMs
+}
+
+/** Live sessions: one per worktree/cwd, only when the newest session's lease has not expired (S15). */
+export function liveSessionIdsWithLeases(
+	sessions: readonly SessionState[],
+	leases: ReadonlyMap<string, SessionLease>,
+	nowMs: number,
+): Set<string> {
+	const newestByTab = new Map<string, SessionState>()
+	for (const session of sessions) {
+		const key = tabWorktreeOf(session)
+		const current = newestByTab.get(key)
+		if (current === undefined || session.sessionId > current.sessionId) newestByTab.set(key, session)
+	}
+	const live = new Set<string>()
+	for (const session of newestByTab.values()) {
+		if (isLeaseLive(leases.get(session.sessionId), nowMs)) live.add(session.sessionId)
+	}
+	return live
+}
+
+/** Acquires the single-writer fencing lease of a notice store; another active owner is fenced out (S16). */
+export function acquireNoticeWriter(
+	root: string,
+	ownerId: string,
+	nowMs: number,
+	ttlMs = NOTICE_WRITER_TTL_MS,
+): NoticeWriterLease | undefined {
+	mkdirSync(root, { recursive: true, mode: 0o700 })
+	const existing = readNoticeWriter(root)
+	const active = existing !== undefined && existing.expiresAtMs > nowMs
+	if (active && existing.ownerId !== ownerId) return undefined
+	const fencingToken = active && existing !== undefined ? existing.fencingToken : (existing?.fencingToken ?? 0) + 1
+	const lease: NoticeWriterLease = {
+		schema: NOTICE_WRITER_SCHEMA,
+		ownerId,
+		fencingToken,
+		heartbeatAtMs: nowMs,
+		expiresAtMs: nowMs + ttlMs,
+	}
+	writeFileAtomicSync(writerPath(root), `${JSON.stringify(lease)}\n`, 0o600)
+	return lease
+}
+
+/** Verifies that the given fencing lease is still the current, unexpired writer of the store (S16). */
+export function verifyNoticeWriter(root: string, writer: NoticeWriterLease, nowMs: number): boolean {
+	const existing = readNoticeWriter(root)
+	if (existing === undefined) return false
+	return (
+		existing.ownerId === writer.ownerId &&
+		existing.fencingToken === writer.fencingToken &&
+		existing.expiresAtMs > nowMs
+	)
+}
+
+const PROCESS_WRITER_OWNER = `pid-${process.pid}-${Math.random().toString(36).slice(2, 10)}`
+
+/** The writer lease used by this process's monitor operations, shared so they do not fence each other out. */
+export function acquireMonitorNoticeWriter(root: string, nowMs: number): NoticeWriterLease | undefined {
+	return acquireNoticeWriter(root, PROCESS_WRITER_OWNER, nowMs, NOTICE_WRITER_TTL_MS)
+}
+
+function readNoticeWriter(root: string): NoticeWriterLease | undefined {
+	try {
+		const parsed = JSON.parse(readFileSync(writerPath(root), "utf8")) as Record<string, unknown>
+		if (parsed.schema !== NOTICE_WRITER_SCHEMA) return undefined
+		const ownerId = text(parsed.ownerId)
+		const fencingToken = parsed.fencingToken
+		const heartbeatAtMs = parsed.heartbeatAtMs
+		const expiresAtMs = parsed.expiresAtMs
+		if (
+			ownerId === undefined ||
+			typeof fencingToken !== "number" ||
+			!Number.isFinite(fencingToken) ||
+			typeof heartbeatAtMs !== "number" ||
+			!Number.isFinite(heartbeatAtMs) ||
+			typeof expiresAtMs !== "number" ||
+			!Number.isFinite(expiresAtMs)
+		) {
+			return undefined
+		}
+		return { schema: NOTICE_WRITER_SCHEMA, ownerId, fencingToken, heartbeatAtMs, expiresAtMs }
+	} catch {
+		return undefined
+	}
+}
+
+function writerPath(root: string): string {
+	return join(root, ".writer.json")
+}
+
+function leasePath(root: string, sessionId: string): string {
+	const name = sessionName(sessionId)
+	return join(root, ".leases", `${name}${LEASE_SUFFIX}`)
+}
+
+function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord | undefined {
+	const status = record.status
+	if (record.schema !== NOTICE_RECORD_SCHEMA) return undefined
+	if (status !== "pending" && status !== "auto-resolved" && status !== "resolved" && status !== "dead-letter") {
+		return undefined
+	}
+	const sessionId = text(record.sessionId)
+	const persona = text(record.persona)
+	const project = text(record.project)
+	const tab = text(record.tab)
+	const cwd = text(record.cwd)
+	const orchestratorSessionId = text(record.orchestratorSessionId)
+	if (
+		sessionId === undefined ||
+		persona === undefined ||
+		project === undefined ||
+		tab === undefined ||
+		cwd === undefined ||
+		orchestratorSessionId === undefined
+	) {
+		return undefined
+	}
+	const phase = record.phase
+	if (phase !== "idle" && phase !== "stalled") return undefined
+	const minutes = record.minutes
+	if (typeof minutes !== "number" || !Number.isFinite(minutes)) return undefined
+	const firstSeenAtMs = record.firstSeenAtMs
+	const updatedAtMs = record.updatedAtMs
+	if (typeof updatedAtMs !== "number" || !Number.isFinite(updatedAtMs)) return undefined
+	const base: Omit<IdleNoticeRecord, "status"> = {
+		schema: NOTICE_RECORD_SCHEMA,
+		sessionId,
+		persona,
+		project,
+		tab,
+		cwd,
+		minutes: Math.max(0, Math.floor(minutes)),
+		phase,
+		orchestratorSessionId,
+		firstSeenAtMs: typeof firstSeenAtMs === "number" && Number.isFinite(firstSeenAtMs) ? firstSeenAtMs : updatedAtMs,
+		updatedAtMs,
+	}
+	const worktree = text(record.worktree)
+	if (worktree !== undefined) base.worktree = worktree
+	const lastStep = boundedLine(text(record.lastStep), NOTICE_FIELD_MAX)
+	if (lastStep !== undefined) base.lastStep = lastStep
+	const issue = record.issue
+	if (typeof issue === "number" && Number.isSafeInteger(issue) && issue > 0) base.issue = issue
+	const branch = boundedLine(text(record.branch), NOTICE_FIELD_MAX)
+	if (branch !== undefined) base.branch = branch
+	const lastCommit = boundedLine(text(record.lastCommit), NOTICE_COMMIT_MAX)
+	if (lastCommit !== undefined) base.lastCommit = lastCommit
+	const dirty = record.dirty
+	if (typeof dirty === "number" && Number.isFinite(dirty) && dirty >= 0) base.dirty = Math.floor(dirty)
+	const lastAssistant = boundedLine(text(record.lastAssistant), NOTICE_TEXT_MAX)
+	if (lastAssistant !== undefined) base.lastAssistant = lastAssistant
+	if (record.subdivide === true) base.subdivide = true
+	const deliveryAttempts = record.deliveryAttempts
+	if (typeof deliveryAttempts === "number" && Number.isFinite(deliveryAttempts) && deliveryAttempts >= 0) {
+		base.deliveryAttempts = Math.floor(deliveryAttempts)
+	}
+	const lastDeliveredAtMs = record.lastDeliveredAtMs
+	if (typeof lastDeliveredAtMs === "number" && Number.isFinite(lastDeliveredAtMs)) {
+		base.lastDeliveredAtMs = lastDeliveredAtMs
+	}
+	const revision = record.revision
+	if (typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0) base.revision = revision
+	const sessionFile = text(record.sessionFile)
+	if (sessionFile !== undefined) base.sessionFile = sessionFile
+	const gitError = boundedLine(text(record.gitError), NOTICE_TEXT_MAX)
+	if (gitError !== undefined) base.gitError = gitError
+	if (status === "pending") return { ...base, status: "pending" }
+	const closedAtMs = record.closedAtMs
+	if (typeof closedAtMs !== "number" || !Number.isFinite(closedAtMs)) return undefined
+	if (status === "auto-resolved") {
+		const reason = record.reason
+		if (reason !== "advanced" && reason !== "relaunched" && reason !== "disappeared") return undefined
+		const rawEvidence = record.evidence
+		if (rawEvidence === null || typeof rawEvidence !== "object") return undefined
+		const evidence = rawEvidence as Record<string, unknown>
+		const state = text(evidence.state)
+		const observedMinutes = evidence.minutes
+		const observedStep = text(evidence.lastStep)
+		if (
+			state === undefined ||
+			typeof observedMinutes !== "number" ||
+			!Number.isFinite(observedMinutes) ||
+			observedStep === undefined
+		) {
+			return undefined
+		}
+		return {
+			...base,
+			status: "auto-resolved",
+			closedAtMs,
+			reason,
+			evidence: {
+				state,
+				minutes: Math.max(0, Math.floor(observedMinutes)),
+				lastStep: boundedLine(observedStep, NOTICE_FIELD_MAX) ?? observedStep,
+			},
+		}
+	}
+	if (status === "dead-letter") {
+		const reason = record.reason
+		if (reason !== "retry-cap") return undefined
+		const rawEvidence = record.evidence
+		if (rawEvidence === null || typeof rawEvidence !== "object") return undefined
+		const evidence = rawEvidence as Record<string, unknown>
+		const state = text(evidence.state)
+		const observedMinutes = evidence.minutes
+		const observedStep = text(evidence.lastStep)
+		const attempts = evidence.attempts
+		if (
+			state === undefined ||
+			typeof observedMinutes !== "number" ||
+			!Number.isFinite(observedMinutes) ||
+			observedStep === undefined ||
+			typeof attempts !== "number" ||
+			!Number.isFinite(attempts) ||
+			attempts < 0
+		) {
+			return undefined
+		}
+		const deadLetterEvidence: DeadLetterEvidence = {
+			state,
+			minutes: Math.max(0, Math.floor(observedMinutes)),
+			lastStep: boundedLine(observedStep, NOTICE_FIELD_MAX) ?? observedStep,
+			attempts: Math.floor(attempts),
+		}
+		const issue = evidence.issue
+		if (typeof issue === "number" && Number.isSafeInteger(issue) && issue > 0) deadLetterEvidence.issue = issue
+		return {
+			...base,
+			status: "dead-letter",
+			closedAtMs,
+			reason: "retry-cap",
+			escalatedToHuman: true,
+			evidence: deadLetterEvidence,
+		}
+	}
+	const rawDecision = record.decision
+	if (rawDecision !== undefined && (rawDecision === null || typeof rawDecision !== "object")) return undefined
+	return rawDecision === undefined
+		? { ...base, status: "resolved", closedAtMs }
+		: { ...base, status: "resolved", closedAtMs, decision: rawDecision as Record<string, unknown> }
+}
+
