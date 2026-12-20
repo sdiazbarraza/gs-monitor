@@ -802,7 +802,8 @@ test("delivery into another session's context is a custom message that never for
 
 		const sent = harness.pi.sent.filter((entry) => entry.message.customType === PROGRESS_MESSAGE_TYPE)
 		assert.equal(sent.length, 1)
-		assert.equal(sent[0]?.message.display, true)
+		// S13: delivered as hidden context, never painted in the orchestrator window.
+		assert.equal(sent[0]?.message.display, false)
 		const details = sent[0]?.message.details as { gsMonitor?: { sessionId?: string; orchestratorSessionId?: string } } | undefined
 		assert.equal(details?.gsMonitor?.sessionId, CHILD)
 		assert.equal(details?.gsMonitor?.orchestratorSessionId, ORCHESTRATOR)
@@ -877,7 +878,8 @@ test("a pending notice is re-injected on every orchestrator turn and blocks endi
 			| { message?: { customType?: string; content?: string; display?: boolean } }
 			| undefined
 		assert.equal(first?.message?.customType, NOTICE_MESSAGE_TYPE)
-		assert.equal(first?.message?.display, true)
+		// S13: the obligation reaches the model as hidden context, never painted in the window.
+		assert.equal(first?.message?.display, false)
 		const content = String(first?.message?.content ?? "")
 		assert.match(content, new RegExp(CHILD))
 		assert.match(content, /polar/)
@@ -915,7 +917,7 @@ test("a pending notice is re-injected on every orchestrator turn and blocks endi
 		const added = ended?.entries?.at(-1)
 		assert.equal(added?.type, "custom_message")
 		assert.equal(added?.customType, NOTICE_MESSAGE_TYPE)
-		assert.equal(added?.display, true)
+		assert.equal(added?.display, false)
 		assert.match(String(added?.content ?? ""), /herdr tab close <tab>/)
 		assert.equal(String(added?.content ?? "").split("resolveNotice").length - 1, 1)
 
@@ -926,7 +928,7 @@ test("a pending notice is re-injected on every orchestrator turn and blocks endi
 		assert.equal(mid?.continue, true)
 		assert.equal(mid?.entries?.length, 1)
 		assert.equal(mid?.entries?.at(-1)?.customType, NOTICE_MESSAGE_TYPE)
-		assert.equal(mid?.entries?.at(-1)?.display, true)
+		assert.equal(mid?.entries?.at(-1)?.display, false)
 
 		// S2: a non-completed outcome no longer skips the guard either.
 		for (const outcome of ["aborted", "error", "max_turns"]) {

@@ -364,7 +364,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const failure = send({
 				customType: PROGRESS_MESSAGE_TYPE,
 				content: formatProgressMessage(record, COMMAND),
-				display: true,
+				display: false,
 				details: { gsMonitor: { sessionId: record.sessionId, orchestratorSessionId: own, signature: record.signature } },
 			})
 			if (failure !== undefined) {
@@ -387,7 +387,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const failure = send({
 				customType: PROMPT_MESSAGE_TYPE,
 				content: formatPromptMessage(announcement, COMMAND),
-				display: true,
+				display: false,
 				details: { gsMonitor: { sessionId: announcement.sessionId, orchestratorSessionId: own } },
 			})
 			if (failure !== undefined) {
@@ -515,7 +515,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				message: {
 					customType: NOTICE_MESSAGE_TYPE,
 					content: formatNoticeReminder(notices, COMMAND),
-					display: true,
+					display: false,
 					details: { gsMonitor: { pendingNotices: notices.map((notice) => notice.sessionId), orchestratorSessionId: own } },
 				},
 			}
@@ -526,7 +526,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	})
 
 	// Turn-end guard (S2): while any pending notice is addressed to this orchestrator, Pi's `turn_end` boundary
-	// continues the run with exactly one re-injection. It is unconditional: the guard never skips on outcome,
+	// continues the run with exactly one hidden re-injection. It is unconditional: the guard never skips on outcome,
 	// tool results or its own failure; a failure is reported as a "no disponible" line and lets the turn close (S3).
 	pi.on(
 		"turn_end",
@@ -550,7 +550,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 					type: "custom_message",
 					customType: NOTICE_MESSAGE_TYPE,
 					content: formatNoticeReminder(notices, COMMAND),
-					display: true,
+					display: false,
 					details: { gsMonitor: { pendingNotices: notices.map((notice) => notice.sessionId), orchestratorSessionId: own } },
 				})
 				return { entries, continue: true }

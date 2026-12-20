@@ -120,6 +120,7 @@ function makePi() {
 	const commands = new Map<string, RegisteredCommand>()
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>()
 	const used: string[] = []
+	const messages: { message: { customType?: string; content?: string; display?: boolean }; options: unknown }[] = []
 	const api = {
 		registerCommand(name: string, options: RegisteredCommand) {
 			used.push(`registerCommand:${name}`)
@@ -131,11 +132,15 @@ function makePi() {
 			registered.push(handler)
 			handlers.set(event, registered)
 		},
+		sendMessage(message: { customType?: string; content?: string; display?: boolean }, options?: unknown) {
+			messages.push({ message, options })
+		},
 	}
 	return {
 		api,
 		commands,
 		used,
+		messages,
 		async run(name: string, args: string, ctx: unknown) {
 			const command = commands.get(name)
 			assert.ok(command, `${name} was not registered`)
@@ -258,8 +263,10 @@ test("the aggregator registers one command, keeps every alias, and touches no to
 		// The only events are the session teardown plus the blocking-prompt lifecycle `session-monitor` announces and
 		// answers (S15-S20); no tool surface is reached from any of them.
 		assert.deepEqual([...new Set(harness.pi.used.filter((entry) => entry.startsWith("on:")))].sort(), [
+			"on:before_agent_start",
 			"on:message_start",
 			"on:session_shutdown",
+			"on:turn_end",
 			"on:ui_prompt_end",
 			"on:ui_prompt_start",
 		])
@@ -276,15 +283,25 @@ test("`on` starts exactly the four monitors, each with its own timer, and each p
 
 		assert.equal(harness.timers.live().length, 4)
 		// S21: `session-monitor` paints nothing until a prompt is pending or a read fails.
-		for (const key of ["pr-monitor", "subagent-watch", "session-state"]) {
-			assert.notEqual(harness.ui.lastStatus(key), undefined, `${key} must show its own line`)
-		}
+		assert.notEqual(harness.ui.lastStatus("session-state"), undefined, "session-state must show its own line")
+		// S13: `subagent-watch` delivers hidden context and paints no line at all.
+		assert.equal(harness.ui.lastStatus("subagent-watch"), undefined)
+		assert.equal(harness.ui.lastWidget("subagent-watch"), undefined)
+		const watchMessages = harness.pi.messages.filter((entry) => entry.message.customType === "gs-monitor.subagent-watch")
+		assert.equal(watchMessages.length, 1)
+		assert.equal(watchMessages[0]?.message.display, false)
+		assert.match(watchMessages[0]?.message.content ?? "", /^\[subagent-watch\]\n\nsubagent-watch · sin subagentes en ejecución$/)
+		// `pr-monitor` announces the list as a session message and paints no line at all.
+		assert.equal(harness.ui.lastStatus("pr-monitor"), undefined)
+		assert.equal(harness.ui.lastWidget("pr-monitor"), undefined)
+		const prMessages = harness.pi.messages.filter((entry) => entry.message.customType === "gs-monitor.pr-monitor")
+		assert.equal(prMessages.length, 1)
+		assert.match(prMessages[0]?.message.content ?? "", /^\[pr-monitor\]\n\npr-monitor · /)
 		assert.equal(harness.ui.lastStatus("session-monitor"), undefined)
 		assert.equal(harness.ui.lastWidget("session-monitor"), undefined)
 		assert.equal(harness.ui.notices.at(-1)?.message, "gs-monitor activado: 4 de 4 monitores.")
 		assert.equal(harness.ui.notices.at(-1)?.level, "info")
 		assert.equal(harness.ui.lastStatus("session-state"), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
-		assert.equal(harness.ui.lastStatus("subagent-watch"), "subagent-watch · sin subagentes en ejecución")
 	} finally {
 		cleanup(store)
 	}
@@ -353,9 +370,15 @@ test("a monitor that fails to start degrades to its own line and the other three
 			harness.ui.lastStatus("session-state"),
 			"session-state · no disponible: el temporizador de 1111 ms no arranca",
 		)
-		for (const key of ["pr-monitor", "subagent-watch"]) {
-			assert.notEqual(harness.ui.lastStatus(key), undefined, `${key} must still be on`)
-		}
+		assert.equal(harness.ui.lastStatus("subagent-watch"), undefined)
+		assert.equal(harness.ui.lastWidget("subagent-watch"), undefined)
+		const watchMessages = harness.pi.messages.filter((entry) => entry.message.customType === "gs-monitor.subagent-watch")
+		assert.equal(watchMessages.length, 1, "subagent-watch must still be on and delivering hidden context")
+		assert.equal(watchMessages[0]?.message.display, false)
+		assert.match(
+			harness.pi.messages.find((entry) => entry.message.customType === "gs-monitor.pr-monitor")?.message.content ?? "",
+			/^\[pr-monitor\]\n\npr-monitor · /,
+		)
 		assert.equal(
 			harness.ui.notices.at(-1)?.message,
 			"gs-monitor activado: 3 de 4 monitores; no arrancó session-state (el temporizador de 1111 ms no arranca).",
@@ -393,7 +416,11 @@ test("the standalone commands keep working on the same monitor, so there is one 
 		await harness.pi.run("session-monitor", "off", harness.ctx)
 		assert.equal(harness.timers.live().length, 3, "the alias stops only its own monitor")
 		assert.equal(harness.ui.lastStatus("session-monitor"), undefined)
-		assert.notEqual(harness.ui.lastStatus("pr-monitor"), undefined)
+		assert.equal(harness.ui.lastStatus("pr-monitor"), undefined)
+		assert.match(
+			harness.pi.messages.find((entry) => entry.message.customType === "gs-monitor.pr-monitor")?.message.content ?? "",
+			/^\[pr-monitor\]\n\npr-monitor · /,
+		)
 
 		await harness.pi.run("session-monitor", "on", harness.ctx)
 		assert.equal(harness.timers.live().length, 4)

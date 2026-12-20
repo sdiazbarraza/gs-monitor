@@ -1,10 +1,11 @@
 /**
  * Subagent Watch extension
  *
- * `/subagent-watch on` shows, in the footer status line and as a widget above the editor, which subagent tasks are
- * still `running` without an observable change for longer than the stall threshold (5 minutes by default), where
- * each one stopped, and the exact subagent call the orchestrator has to run. `/subagent-watch off` stops the timer
- * and clears both lines. The store is only read: this extension never writes to it and never touches the tasks.
+ * `/subagent-watch on` delivers, as hidden session context (`display: false`, S13), which subagent tasks are still
+ * `running` without an observable change for longer than the stall threshold (5 minutes by default), where each one
+ * stopped, and the exact subagent call the orchestrator has to run. Nothing is painted in the window: the model
+ * receives the report as context and the human sees no listing. `/subagent-watch off` stops the timer and leaves no
+ * line behind. The store is only read: this extension never writes to it and never touches the tasks.
  *
  * ## What this extension cannot do, and why the report names the call
  *
@@ -52,6 +53,9 @@ export const COMMAND = "subagent-watch"
 export const INTERVAL_ENV = SUBAGENT_INTERVAL_ENV
 export const STALL_ENV = SUBAGENT_STALL_ENV
 export const TASKS_DIR_ENV = SUBAGENT_TASKS_DIR_ENV
+export const MESSAGE_TYPE = "gs-monitor.subagent-watch"
+/** First line of every hidden announcement, the same shape as the runtime notices. */
+export const HEADER = `[${COMMAND}]`
 
 export interface SubagentWatchDeps {
 	env?: MonitorEnv
@@ -68,6 +72,8 @@ export function subagentWatch(pi: ExtensionAPI, deps: SubagentWatchDeps = {}): v
 	const thresholdMs = readIntervalMs(env, STALL_ENV, SUBAGENT_STALL_MS)
 	const registry = deps.registry ?? monitorRegistry
 
+	// The last text announced; a refresh that repeats it sends nothing.
+	let announced: string | undefined
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
 		intervalMs,
@@ -79,10 +85,27 @@ export function subagentWatch(pi: ExtensionAPI, deps: SubagentWatchDeps = {}): v
 				thresholdMs,
 				command: COMMAND,
 			}),
+		// S13: the report is context for the model, never painted in the human's window.
+		deliver: (_ctx, lines) => {
+			const text = lines.join("\n")
+			if (text === announced) return
+			pi.sendMessage(
+				{ customType: MESSAGE_TYPE, content: `${HEADER}\n\n${text}`, display: false },
+				{ deliverAs: "steer" },
+			)
+			announced = text
+		},
 	})
 
 	// One code path per monitor: `/subagent-watch` and `/gs-monitor` drive this same pair.
-	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
+	registry.register({
+		name: COMMAND,
+		start: (ctx) => monitor.start(ctx),
+		stop: () => {
+			announced = undefined
+			monitor.stop()
+		},
+	})
 
 	pi.registerCommand(COMMAND, {
 		description:
@@ -94,6 +117,7 @@ export function subagentWatch(pi: ExtensionAPI, deps: SubagentWatchDeps = {}): v
 				return
 			}
 			if (parsed.action === "on") {
+				announced = undefined
 				await registry.start(COMMAND, ctx)
 				ctx.ui.notify(
 					`subagent-watch activado (umbral ${minutes(thresholdMs)}, refresco cada ${seconds(intervalMs)}).`,
