@@ -102,9 +102,16 @@ interface RegisteredCommand {
 	handler(args: string, ctx: unknown): Promise<void> | void
 }
 
+interface SentMessage {
+	customType?: string
+	content?: string
+	display?: boolean
+}
+
 function makePi() {
 	const commands = new Map<string, RegisteredCommand>()
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>()
+	const messages: { message: SentMessage; options: unknown }[] = []
 	const api = {
 		registerCommand(name: string, options: RegisteredCommand) {
 			commands.set(name, options)
@@ -114,11 +121,14 @@ function makePi() {
 			registered.push(handler)
 			handlers.set(event, registered)
 		},
-		sendMessage() {},
+		sendMessage(message: SentMessage, options?: unknown) {
+			messages.push({ message, options })
+		},
 	}
 	return {
 		api,
 		commands,
+		messages,
 		async run(name: string, args: string, ctx: unknown) {
 			const command = commands.get(name)
 			assert.ok(command, `${name} was not registered`)
@@ -255,8 +265,15 @@ test("/pr-monitor on renders the first refresh at once and schedules a 60 s refr
 
 	await pi.run("pr-monitor", "on", ctx)
 
-	assert.equal(ui.lastStatus("pr-monitor"), "pr-monitor · 1 pull request abierto")
-	assert.deepEqual(ui.lastWidget("pr-monitor"), ["#1 · One · checks: ok"])
+	// The pull request list arrives as a session message and paints no line.
+	assert.equal(ui.lastStatus("pr-monitor"), undefined)
+	assert.equal(ui.lastWidget("pr-monitor"), undefined)
+	assert.equal(pi.messages.length, 1)
+	assert.equal(
+		pi.messages[0]?.message.content,
+		"[pr-monitor]\n\npr-monitor · 1 pull request abierto\n#1 · One · checks: ok",
+	)
+	assert.equal(pi.messages[0]?.message.display, true)
 	assert.equal(timers.live().length, 1)
 	assert.equal(timers.live()[0]?.ms, 60_000)
 	assert.equal(timers.live()[0]?.unrefed, true)
@@ -334,14 +351,22 @@ test("the pull request refresh picks up new output on the next tick", async () =
 	const ctx = makeContext(ui, REPO, join(REPO, ".sessions"))
 
 	await pi.run("pr-monitor", "on", ctx)
-	assert.equal(ui.lastStatus("pr-monitor"), "pr-monitor · sin pull requests abiertos")
+	assert.equal(pi.messages.at(-1)?.message.content, "[pr-monitor]\n\npr-monitor · sin pull requests abiertos")
 
 	pullRequests = [{ number: 9, title: "Nine", statusCheckRollup: [{ status: "IN_PROGRESS" }] }]
 	await timers.tick()
 
-	assert.equal(ui.lastStatus("pr-monitor"), "pr-monitor · 1 pull request abierto")
-	assert.deepEqual(ui.lastWidget("pr-monitor"), ["#9 · Nine · checks: pendiente"])
+	assert.equal(
+		pi.messages.at(-1)?.message.content,
+		"[pr-monitor]\n\npr-monitor · 1 pull request abierto\n#9 · Nine · checks: pendiente",
+	)
 	assert.equal(calls.filter((call) => call.command === "gh").length, 2)
+
+	// The same list on the next tick is already announced: no second message.
+	const announced = pi.messages.length
+	await timers.tick()
+	assert.equal(pi.messages.length, announced)
+	assert.equal(calls.filter((call) => call.command === "gh").length, 3)
 })
 
 test("/session-monitor off clears its timer and its status line", async () => {
@@ -493,8 +518,8 @@ test("a directory that is not a Git repository keeps pr-monitor active and repor
 
 	await pi.run("pr-monitor", "on", ctx)
 
-	const status = ui.lastStatus("pr-monitor")
-	assert.match(status ?? "", /^pr-monitor · no disponible: .*no es un repositorio Git/)
+	const content = pi.messages.at(-1)?.message.content
+	assert.match(content ?? "", /^\[pr-monitor\]\n\npr-monitor · no disponible: .*no es un repositorio Git/)
 	assert.equal(ui.lastWidget("pr-monitor"), undefined)
 	assert.equal(timers.live().length, 1)
 })
@@ -512,7 +537,10 @@ test("a failing gh keeps pr-monitor active and reports one line", async () => {
 
 	await pi.run("pr-monitor", "on", ctx)
 
-	assert.match(ui.lastStatus("pr-monitor") ?? "", /^pr-monitor · no disponible: gh pr list falló: HTTP 401/)
+	assert.match(
+		pi.messages.at(-1)?.message.content ?? "",
+		/^\[pr-monitor\]\n\npr-monitor · no disponible: gh pr list falló: HTTP 401/,
+	)
 	assert.equal(timers.live().length, 1)
 })
 
@@ -584,7 +612,11 @@ test("activating a monitor writes nothing to the session store", async () => {
 		await pi.run("pr-monitor", "on", ctx)
 		await pi.run("pr-monitor", "off", ctx)
 
-		assert.deepEqual(readdirSync(store.root), before)
+		// The monitor's own store may live beside the sessions (leases/notices); the session store itself is untouched.
+		assert.deepEqual(
+			readdirSync(store.root).filter((name) => name !== ".gs-monitor"),
+			before,
+		)
 	} finally {
 		cleanup(store)
 	}

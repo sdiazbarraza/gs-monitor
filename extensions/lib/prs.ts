@@ -1,9 +1,18 @@
 /**
  * Read-only view of the open pull requests of the repository of the current directory.
  *
- * `gh pr list --json number,title,statusCheckRollup` runs per refresh with a timeout, and its output is
- * parsed defensively: a missing `gh`, an unauthenticated `gh`, a directory that is not a Git repository
- * or an unexpected payload all degrade to a single "no disponible" line carrying the cause.
+ * `gh pr list --json number,title,headRefName,headRefOid,statusCheckRollup,additions,deletions,labels,reviewDecision,
+ * reviews,comments,reviewRequests,mergeable,mergeStateStatus` runs per refresh with a timeout (cached in process memory
+ * for a TTL, S24), and its output is parsed defensively: a missing `gh`, an unauthenticated `gh`, a directory that is
+ * not a Git repository or an unexpected payload all degrade to a single "no disponible" line carrying the cause.
+ *
+ * ## Merge policy (reported, never applied)
+ *
+ * - A pull request is mergeable ONLY when it carries the label `status:approved`; without it the report says
+ *   `no mergeable: falta label status:approved`.
+ * - The responsible session comes from the label `session:<name>` (`dona`, `yoly`, `polar`, `sombra`, `chongo`);
+ *   only that session merges it. A pull request missing a valid `session:<name>` is reported as a blocking anomaly.
+ * - The monitor never merges, comments, pushes or edits labels: it only reads with `gh pr list` and reports.
  */
 
 import type { Exec, ExecResult } from "./exec.ts"
@@ -14,19 +23,49 @@ export const PR_INTERVAL_MS = 60_000
 export const PR_JSON_FIELDS = "number,title,statusCheckRollup"
 export const GIT_TIMEOUT_MS = 5_000
 export const GH_TIMEOUT_MS = 20_000
+/** TTL of the in-memory gh state cache (S24). */
+export const GH_CACHE_TTL_MS = 60_000
+/** Environment override of the gh state cache TTL in milliseconds (S24). */
+export const GH_CACHE_TTL_ENV = "GS_MONITOR_GH_CACHE_TTL_MS"
+
+/** The only label that makes a pull request mergeable. */
+export const APPROVED_LABEL = "status:approved"
+/** The label names whose session may merge a pull request. */
+export const KNOWN_SESSION_NAMES = ["dona", "yoly", "polar", "sombra", "chongo"] as const
+/** The blocking anomaly reported when a pull request lacks a valid `session:<name>` label. */
+export const SESSION_LABEL_ANOMALY = `ANOMALÍA BLOQUEANTE: falta label session:<name> (válidas: ${KNOWN_SESSION_NAMES.map((name) => `session:${name}`).join(", ")})`
 
 export type CheckSummary = "ok" | "pendiente" | "falla" | "sin checks"
+export type PrActionReason = "approved" | "commented" | "red-ci" | "missing-session"
 
 export interface PullRequestSummary {
 	number: number
 	title: string
 	checks: CheckSummary
+	branch: string
+	head: string
+	changedLines: number
+	conflict: boolean
+	reviewRequested: boolean
+	rddConsentPending: boolean
+	labels: string[]
+	approvedByReview: boolean
+	approvedByLabel: boolean
+	approved: boolean
+	mergeable: boolean
+	missingLabel?: string
+	responsibleSession?: string
+	sessionAnomaly?: string
+	commented: boolean
+	commentFingerprint?: string
+	actionReasons: PrActionReason[]
 }
 
 /** Conclusions and status-context states that mean "this check failed". */
 const FAILED = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"])
 /** Values that mean the check has not finished yet. */
 const RUNNING = new Set(["PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING"])
+const REASON_ORDER: PrActionReason[] = ["approved", "commented", "red-ci", "missing-session"]
 
 /**
  * Collapses `statusCheckRollup` into one state. A failure wins over a pending check, and a value the
@@ -94,13 +133,182 @@ export function parsePullRequests(stdout: string): PullRequestsParse | PullReque
 		if (typeof item !== "object" || item === null) continue
 		const record = item as Record<string, unknown>
 		if (typeof record.number !== "number") continue
-		pullRequests.push({
-			number: record.number,
-			title: typeof record.title === "string" ? record.title.trim() : "",
-			checks: summarizeChecks(record.statusCheckRollup),
-		})
+		pullRequests.push(pullRequestOf(record))
 	}
 	return { pullRequests }
+}
+
+/** Builds the report view of one pull request: checks, labels, review, comments and merge policy. */
+function pullRequestOf(record: Record<string, unknown>): PullRequestSummary {
+	const labels = labelsOf(record.labels)
+	const lowered = labels.map((label) => label.toLowerCase())
+	const approvedByLabel = lowered.includes(APPROVED_LABEL)
+	const reviews = arrayOf(record.reviews)
+	const reviewDecision = upper(record.reviewDecision)
+	const approvedByReview =
+		reviewDecision !== undefined
+			? reviewDecision === "APPROVED"
+			: reviews.some((review) => upper(review.state) === "APPROVED")
+	const approved = approvedByReview || approvedByLabel
+	const mergeable = approvedByLabel
+	const missingLabel = mergeable ? undefined : APPROVED_LABEL
+	const responsibleSession = responsibleSessionOf(lowered)
+	const sessionAnomaly = responsibleSession === undefined ? SESSION_LABEL_ANOMALY : undefined
+	const comments = commentStateOf(record)
+	const checks = summarizeChecks(record.statusCheckRollup)
+	const additions = nonNegative(record.additions)
+	const deletions = nonNegative(record.deletions)
+	const changedLines =
+		typeof record.changedLines === "number" && Number.isFinite(record.changedLines)
+			? Math.max(0, Math.floor(record.changedLines))
+			: additions + deletions
+	const branch = stringOf(record.headRefName) ?? ""
+	const head = stringOf(record.headRefOid) ?? branch
+	const mergeableValue = upper(record.mergeable)
+	const mergeStateStatus = upper(record.mergeStateStatus)
+	const conflict =
+		record.conflict === true ||
+		record.hasConflict === true ||
+		mergeableValue === "CONFLICTING" ||
+		mergeStateStatus === "DIRTY"
+	const reviewRequests = arrayOf(record.reviewRequests)
+	const reviewRequested =
+		record.reviewRequested === true || reviewDecision === "REVIEW_REQUIRED" || reviewRequests.length > 0
+	const rddConsentPending = record.rddConsentPending === true || lowered.some(isRddConsentLabel)
+
+	const reasons = new Set<PrActionReason>()
+	if (approved) reasons.add("approved")
+	if (comments.commented) reasons.add("commented")
+	if (checks === "falla") reasons.add("red-ci")
+	if (responsibleSession === undefined) reasons.add("missing-session")
+
+	const summary: PullRequestSummary = {
+		number: record.number as number,
+		title: typeof record.title === "string" ? record.title.trim() : "",
+		checks,
+		branch,
+		head,
+		changedLines,
+		conflict,
+		reviewRequested,
+		rddConsentPending,
+		labels,
+		approvedByReview,
+		approvedByLabel,
+		approved,
+		mergeable,
+		commented: comments.commented,
+		actionReasons: REASON_ORDER.filter((reason) => reasons.has(reason)),
+	}
+	if (missingLabel !== undefined) summary.missingLabel = missingLabel
+	if (responsibleSession !== undefined) summary.responsibleSession = responsibleSession
+	if (sessionAnomaly !== undefined) summary.sessionAnomaly = sessionAnomaly
+	if (comments.fingerprint !== undefined) summary.commentFingerprint = comments.fingerprint
+	return summary
+}
+
+function nonNegative(value: unknown): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return 0
+	return Math.max(0, Math.floor(value))
+}
+
+function stringOf(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const trimmed = value.trim()
+	return trimmed.length > 0 ? trimmed : undefined
+}
+
+function isRddConsentLabel(label: string): boolean {
+	return (
+		label === "rdd:review-consent" ||
+		label === "rdd-review-consent" ||
+		label === "review:rdd-consent" ||
+		label.includes("review-consent") ||
+		(label.includes("rdd") && label.includes("consent"))
+	)
+}
+
+function labelsOf(value: unknown): string[] {
+	if (!Array.isArray(value)) return []
+	const labels: string[] = []
+	for (const item of value) {
+		if (typeof item === "string") {
+			const name = firstLine(item)
+			if (name.length > 0) labels.push(name)
+			continue
+		}
+		if (typeof item !== "object" || item === null) continue
+		const name = (item as Record<string, unknown>).name
+		if (typeof name === "string") {
+			const line = firstLine(name)
+			if (line.length > 0) labels.push(line)
+		}
+	}
+	return labels
+}
+
+function responsibleSessionOf(loweredLabels: readonly string[]): string | undefined {
+	for (const label of loweredLabels) {
+		if (!label.startsWith("session:")) continue
+		const name = label.slice("session:".length).trim()
+		if ((KNOWN_SESSION_NAMES as readonly string[]).includes(name)) return name
+	}
+	return undefined
+}
+
+function arrayOf(value: unknown): Record<string, unknown>[] {
+	if (!Array.isArray(value)) return []
+	return value.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+}
+
+interface CommentState {
+	commented: boolean
+	fingerprint?: string
+}
+
+/**
+ * Issue comments (`comments`) plus comment-bearing reviews (`reviews`): a review with state `COMMENTED`,
+ * `CHANGES_REQUESTED` or a non-empty body counts as a review comment. The fingerprint changes whenever the comment
+ * or review set does, so a pending notice updates on new activity and disappears when the comments go.
+ */
+function commentStateOf(record: Record<string, unknown>): CommentState {
+	const tokens: string[] = []
+	const comments = record.comments
+	if (Array.isArray(comments)) {
+		for (let index = 0; index < comments.length; index += 1) {
+			const item = comments[index]
+			if (typeof item === "object" && item !== null) {
+				const comment = item as Record<string, unknown>
+				tokens.push(`issue:${tokenOf(comment, index)}`)
+			} else {
+				tokens.push(`issue:${index}`)
+			}
+		}
+	} else if (typeof comments === "number" && Number.isFinite(comments) && comments > 0) {
+		tokens.push(`issue-count:${Math.floor(comments)}`)
+	}
+	for (let index = 0; index < arrayOf(record.reviews).length; index += 1) {
+		const review = arrayOf(record.reviews)[index]
+		const state = upper(review.state)
+		const hasBody = typeof review.body === "string" && review.body.trim().length > 0
+		if (state !== "COMMENTED" && state !== "CHANGES_REQUESTED" && !hasBody) continue
+		tokens.push(`review:${tokenOf(review, index)}`)
+	}
+	if (tokens.length === 0) return { commented: false }
+	const joined = tokens.join("|")
+	return {
+		commented: true,
+		fingerprint: joined.length <= 160 ? joined : `${joined.slice(0, 159)}…`,
+	}
+}
+
+function tokenOf(record: Record<string, unknown>, index: number): string {
+	const id = record.id ?? record.databaseId
+	if (typeof id === "string" || typeof id === "number") return String(id)
+	const at = record.createdAt ?? record.submittedAt
+	if (typeof at === "string") return at
+	const state = upper(record.state)
+	return [state ?? "", String(index)].filter((part) => part.length > 0).join("-")
 }
 
 /** The status line (count) plus one line per pull request (number, title, check state). */

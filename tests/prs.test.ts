@@ -96,9 +96,49 @@ test("parses the gh pr list JSON into number, title and check state", () => {
 	)
 
 	assert.ok("pullRequests" in parsed)
+	const anomaly =
+		"ANOMALÍA BLOQUEANTE: falta label session:<name> (válidas: session:dona, session:yoly, session:polar, session:sombra, session:chongo)"
 	assert.deepEqual(parsed.pullRequests, [
-		{ number: 12, title: "Fix the flaky login test", checks: "ok" },
-		{ number: 13, title: "Add PR monitor", checks: "falla" },
+		{
+			number: 12,
+			title: "Fix the flaky login test",
+			checks: "ok",
+			branch: "",
+			head: "",
+			changedLines: 0,
+			conflict: false,
+			reviewRequested: false,
+			rddConsentPending: false,
+			labels: [],
+			approvedByReview: false,
+			approvedByLabel: false,
+			approved: false,
+			mergeable: false,
+			commented: false,
+			actionReasons: ["missing-session"],
+			missingLabel: "status:approved",
+			sessionAnomaly: anomaly,
+		},
+		{
+			number: 13,
+			title: "Add PR monitor",
+			checks: "falla",
+			branch: "",
+			head: "",
+			changedLines: 0,
+			conflict: false,
+			reviewRequested: false,
+			rddConsentPending: false,
+			labels: [],
+			approvedByReview: false,
+			approvedByLabel: false,
+			approved: false,
+			mergeable: false,
+			commented: false,
+			actionReasons: ["red-ci", "missing-session"],
+			missingLabel: "status:approved",
+			sessionAnomaly: anomaly,
+		},
 	])
 })
 
