@@ -32,6 +32,7 @@
  */
 
 import {
+	acquireMonitorNoticeWriter,
 	closeNoticeRecord,
 	readNoticeRecords,
 	resolvedClosure,
@@ -131,7 +132,18 @@ export function resolveNoticeDecision(
 		decision.alternatives = params.alternatives
 	}
 	const closure = resolvedClosure(decision, options.nowMs)
-	closeNoticeRecord(root, notice, closure)
+	const writer = acquireMonitorNoticeWriter(root, options.nowMs)
+	if (writer === undefined) {
+		throw new Error(`${RESOLVE_NOTICE_TOOL} · no disponible: otro escritor mantiene el almacén de avisos`)
+	}
+	const closed = closeNoticeRecord(root, notice, closure, {
+		expectedRevision: notice.revision,
+		writer,
+		nowMs: options.nowMs,
+	})
+	if (!closed) {
+		throw new NoticeDecisionValidationError("el aviso cambió mientras se registraba la decisión; leelo de nuevo e intentá otra vez")
+	}
 	const record: ResolvedNoticeRecord = {
 		...notice,
 		status: "resolved",

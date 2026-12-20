@@ -31,12 +31,24 @@
  * anything; it only reports and obliges.
  */
 
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import {
+	closeSync,
+	existsSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeSync,
+} from "node:fs"
+import { dirname, join } from "node:path"
 import { readIntervalMs, type MonitorEnv } from "./env.ts"
 import type { Exec } from "./exec.ts"
 import { firstLine, sessionMessage } from "./monitor.ts"
-import { liveSessionIds, tabWorktreeOf, type SessionState } from "./session-state.ts"
+import { tabWorktreeOf, type SessionState } from "./session-state.ts"
 import { resolveSessionsRoot } from "./sessions.ts"
 
 /** Record schema of one pending idle notice. */
@@ -48,10 +60,27 @@ export const NOTICE_MESSAGE_TYPE = "gs-monitor.notice"
 /** Root of the notice records; defaults to `<sessions root>/.gs-monitor/notices`. */
 export const NOTICE_DIR_ENV = "GS_MONITOR_NOTICES_DIR"
 
-const RECORD_SUFFIX = ".json"
+const LOG_SUFFIX = ".jsonl"
+const LEASE_SUFFIX = ".json"
 
 /** Bound on each read-only git command used to enrich a notice. */
 export const NOTICE_GIT_TIMEOUT_MS = 3_000
+/** TTL of the in-memory git evidence cache per session and worktree (S20). */
+export const NOTICE_GIT_CACHE_TTL_MS = 60_000
+/** Environment override of the git evidence cache TTL (S20). */
+export const NOTICE_GIT_CACHE_TTL_ENV = "GS_MONITOR_GIT_CACHE_TTL_MS"
+/** TTL of one session liveness lease (S15). */
+export const NOTICE_LEASE_TTL_MS = 90_000
+/** Environment override of the session lease TTL (S15). */
+export const NOTICE_LEASE_TTL_ENV = "GS_MONITOR_LEASE_TTL_MS"
+/** Maximum entries kept in one notice log before compaction bounds it (S18). */
+export const NOTICE_LOG_MAX_ENTRIES = 16
+const NOTICE_LOG_KEEP_ENTRIES = 8
+/** Schema of a session liveness lease (S15). */
+export const NOTICE_LEASE_SCHEMA = "gs-monitor.session-lease/v1"
+/** Schema of the single-writer lease of the notice store (S16). */
+export const NOTICE_WRITER_SCHEMA = "gs-monitor.notice-writer/v1"
+const NOTICE_WRITER_TTL_MS = 30_000
 /** Retries after the initial delivery before a notice dead-letters and escalates to the human (S19). */
 export const NOTICE_MAX_RETRIES = 3
 /** Environment override of the notice retry cap (S19). */
@@ -88,6 +117,30 @@ export interface IdleNoticeRecord {
 	/** Deliveries of this notice without an ack yet (S19); the ack is the closure record. */
 	deliveryAttempts?: number
 	lastDeliveredAtMs?: number
+	/** Monotonic revision of this entry in the session log, for compare-and-swap (S16). */
+	revision?: number
+	/** Session file path, so a transient read failure is not mistaken for disappearance. */
+	sessionFile?: string
+	/** Cause of a failed git evidence read, shown next to "no disponible" (S20). */
+	gitError?: string
+}
+
+/** One session liveness lease: heartbeat renewed by its monitor, expires after its TTL (S15). */
+export interface SessionLease {
+	schema: string
+	sessionId: string
+	heartbeatAtMs: number
+	ttlMs: number
+	expiresAtMs: number
+}
+
+/** The lease of the single writer of a notice store, with a fencing token (S16). */
+export interface NoticeWriterLease {
+	schema: string
+	ownerId: string
+	fencingToken: number
+	heartbeatAtMs: number
+	expiresAtMs: number
 }
 
 /** Why a pending notice closed by itself, with the observed evidence (S4). */
@@ -154,6 +207,8 @@ export interface NoticeEvidence {
 	lastAssistant?: string
 	/** Set by the caller when the S14 subdivision rule applies to this session. */
 	subdivide?: boolean
+	/** Cause of the failed git read, when git evidence could not be read (S20). */
+	gitError?: string
 }
 
 export interface NoticeRecordFailure {
@@ -209,6 +264,7 @@ export function noticeRecordOf(
 		orchestratorSessionId,
 		firstSeenAtMs,
 		updatedAtMs: nowMs,
+		sessionFile: session.file,
 	}
 	if (session.worktree !== undefined && session.worktree.length > 0) record.worktree = session.worktree
 	const lastStep = boundedLine(evidence.lastStep ?? session.openTool ?? session.lastStep, NOTICE_FIELD_MAX)
@@ -229,12 +285,17 @@ export function noticeRecordOf(
 		if (lastAssistant !== undefined) record.lastAssistant = lastAssistant
 	}
 	if (evidence.subdivide === true) record.subdivide = true
+	if (evidence.gitError !== undefined) {
+		const gitError = boundedLine(evidence.gitError, NOTICE_TEXT_MAX)
+		if (gitError !== undefined) record.gitError = gitError
+	}
 	return record
 }
 
 /**
  * Reconciles the store with one scan: publishes one pending record per live stuck session, keeps its first sighting
- * and clears every record whose session advanced, was replaced/relaunched, disappeared or is a ghost.
+ * and clears every record whose session advanced, was replaced/relaunched, disappeared or is a ghost. Liveness is
+ * the session's unexpired lease (S15), writes are single-writer and compare-and-swap on the log revision (S16).
  */
 export async function syncNoticeRecords(
 	root: string,
@@ -243,6 +304,15 @@ export async function syncNoticeRecords(
 	nowMs: number,
 	evidenceFor?: (session: SessionState) => Promise<NoticeEvidence>,
 ): Promise<NoticeSyncResult> {
+	const writer = acquireMonitorNoticeWriter(root, nowMs)
+	if (writer === undefined) {
+		const current = readNoticeRecords(root)
+		return {
+			records: current.records,
+			failures: [...current.failures, { scope: ".writer.json", cause: "otro escritor mantiene el almacén de avisos" }],
+			cleared: 0,
+		}
+	}
 	const store = readStoredRecords(root)
 	const failures = [...store.failures]
 	const pending = store.all.filter((record): record is IdleNoticeRecord => record.status === "pending")
@@ -253,7 +323,7 @@ export async function syncNoticeRecords(
 			.filter((record) => record.status === "resolved" || record.status === "dead-letter")
 			.map((record) => record.sessionId),
 	)
-	const live = liveSessionIds(sessions)
+	const live = liveSessionIdsWithLeases(sessions, readSessionLeases(root), nowMs)
 	const sessionById = new Map(sessions.map((session) => [session.sessionId, session]))
 	const desired = new Map<string, NoticeCandidate>()
 	for (const candidate of candidates) {
@@ -264,24 +334,41 @@ export async function syncNoticeRecords(
 		desired.set(session.sessionId, candidate)
 	}
 	// A still-stuck live session whose delegation read failed keeps its existing notice instead of losing its
-	// orchestrator; every other record that is not desired is cleared.
+	// orchestrator; an expired lease never phantom-closes a notice nor revives a ghost.
+	const keepPending = new Set<string>()
 	for (const record of pending) {
 		if (desired.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
-		if (session !== undefined && live.has(session.sessionId) && (session.phase === "idle" || session.phase === "stalled")) {
+		const stuck = session !== undefined && (session.phase === "idle" || session.phase === "stalled")
+		if (session !== undefined && stuck && live.has(session.sessionId)) {
 			desired.set(record.sessionId, { session, orchestratorSessionId: record.orchestratorSessionId })
+			continue
+		}
+		if (session !== undefined && stuck && !hasLiveSuccessor(session, sessions, live)) {
+			keepPending.add(record.sessionId)
+			continue
+		}
+		if (session === undefined && record.sessionFile !== undefined && existsSync(record.sessionFile)) {
+			// The session file is still there: a failed scan read is not a disappearance (R4-ghostclose).
+			keepPending.add(record.sessionId)
 		}
 	}
 	const existingById = new Map(pending.map((record) => [record.sessionId, record]))
+	const latestById = new Map(store.all.map((record) => [record.sessionId, record]))
 	let cleared = 0
 	for (const record of pending) {
-		if (desired.has(record.sessionId)) continue
+		if (desired.has(record.sessionId) || keepPending.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
 		try {
-			closeNoticeRecord(root, record, autoResolvedClosure(record, session, session !== undefined && live.has(session.sessionId), nowMs))
-			cleared += 1
+			const closed = closeNoticeRecord(
+				root,
+				record,
+				autoResolvedClosure(record, session, session !== undefined && live.has(session.sessionId), nowMs),
+				{ expectedRevision: record.revision, writer, nowMs },
+			)
+			if (closed) cleared += 1
 		} catch (error) {
-			failures.push({ scope: `${record.sessionId}.json`, cause: causeOf(error) })
+			failures.push({ scope: `${record.sessionId}${LOG_SUFFIX}`, cause: causeOf(error) })
 		}
 	}
 	const ordered = [...desired.entries()].sort(([left], [right]) => left.localeCompare(right))
@@ -311,44 +398,69 @@ export async function syncNoticeRecords(
 		// S19: the delivery clock and attempt count survive reconciliation; they only reset when a new notice is born.
 		if (previous?.deliveryAttempts !== undefined) record.deliveryAttempts = previous.deliveryAttempts
 		if (previous?.lastDeliveredAtMs !== undefined) record.lastDeliveredAtMs = previous.lastDeliveredAtMs
-		publishNoticeRecord(root, record)
-		records.push(record)
+		try {
+			const written = publishNoticeRecord(root, record, {
+				expectedRevision: previous?.revision ?? latestById.get(sessionId)?.revision ?? 0,
+				writer,
+				nowMs,
+			})
+			if (written || previous !== undefined) records.push(record)
+		} catch (error) {
+			failures.push({ scope: `${sessionId}${LOG_SUFFIX}`, cause: causeOf(error) })
+		}
 	}
 	return { records, failures, cleared }
 }
 
-/** Writes one pending record when it changed; the same state in the same minute leaves the file untouched. */
-export function publishNoticeRecord(root: string, record: IdleNoticeRecord): boolean {
+/** Whether a newer live session exists in the same worktree/cwd, so a ghost may really be relaunched (S15). */
+function hasLiveSuccessor(session: SessionState, sessions: readonly SessionState[], live: ReadonlySet<string>): boolean {
+	const tab = tabWorktreeOf(session)
+	for (const other of sessions) {
+		if (other.sessionId === session.sessionId) continue
+		if (tabWorktreeOf(other) !== tab) continue
+		if (other.sessionId > session.sessionId && live.has(other.sessionId)) return true
+	}
+	return false
+}
+
+/** Options shared by notice writes: compare-and-swap on the revision and the single-writer fencing lease (S16). */
+export interface NoticeWriteOptions {
+	expectedRevision?: number
+	writer?: NoticeWriterLease
+	nowMs?: number
+}
+
+/** Writes one pending record when it changed; the same state in the same minute leaves the log untouched. */
+export function publishNoticeRecord(root: string, record: IdleNoticeRecord, options: NoticeWriteOptions = {}): boolean {
 	const file = noticePath(root, record.sessionId)
-	const stored = readRecord(file)
+	const current = latestStoredRecord(file)
 	if (
-		stored !== undefined &&
-		stored.status === "pending" &&
-		stored.sessionId === record.sessionId &&
-		stored.persona === record.persona &&
-		stored.project === record.project &&
-		stored.tab === record.tab &&
-		stored.worktree === record.worktree &&
-		stored.cwd === record.cwd &&
-		stored.minutes === record.minutes &&
-		stored.phase === record.phase &&
-		stored.lastStep === record.lastStep &&
-		stored.issue === record.issue &&
-		stored.branch === record.branch &&
-		stored.lastCommit === record.lastCommit &&
-		stored.dirty === record.dirty &&
-		stored.lastAssistant === record.lastAssistant &&
-		stored.orchestratorSessionId === record.orchestratorSessionId &&
-		stored.firstSeenAtMs === record.firstSeenAtMs &&
-		stored.subdivide === record.subdivide &&
-		stored.deliveryAttempts === record.deliveryAttempts &&
-		stored.lastDeliveredAtMs === record.lastDeliveredAtMs
+		current !== undefined &&
+		current.status === "pending" &&
+		current.sessionId === record.sessionId &&
+		current.persona === record.persona &&
+		current.project === record.project &&
+		current.tab === record.tab &&
+		current.worktree === record.worktree &&
+		current.cwd === record.cwd &&
+		current.minutes === record.minutes &&
+		current.phase === record.phase &&
+		current.lastStep === record.lastStep &&
+		current.issue === record.issue &&
+		current.branch === record.branch &&
+		current.lastCommit === record.lastCommit &&
+		current.dirty === record.dirty &&
+		current.lastAssistant === record.lastAssistant &&
+		current.orchestratorSessionId === record.orchestratorSessionId &&
+		current.firstSeenAtMs === record.firstSeenAtMs &&
+		current.subdivide === record.subdivide &&
+		current.deliveryAttempts === record.deliveryAttempts &&
+		current.lastDeliveredAtMs === record.lastDeliveredAtMs &&
+		current.gitError === record.gitError
 	) {
 		return false
 	}
-	mkdirSync(root, { recursive: true, mode: 0o700 })
-	writeFileSync(file, `${JSON.stringify(record, null, "\t")}\n`, { mode: 0o600 })
-	return true
+	return appendNoticeEntry(root, record, options)
 }
 
 /**
@@ -362,11 +474,20 @@ export function resolvedClosure(decision: Record<string, unknown>, closedAtMs: n
 /**
  * Closes one pending record, keeping a durable closure record: either `auto-resolved` with the observed evidence or
  * `resolved` with the recorded orchestrator decision. A pending notice never vanishes without one of the two (S4).
+ * Returns false when compare-and-swap rejects the write because a newer revision won (S16).
  */
-export function closeNoticeRecord(root: string, record: IdleNoticeRecord, closure: NoticeClosureInput): void {
+export function closeNoticeRecord(
+	root: string,
+	record: IdleNoticeRecord,
+	closure: NoticeClosureInput,
+	options: NoticeWriteOptions = {},
+): boolean {
 	const stored = { ...record, ...closure, status: closure.status } as StoredNoticeRecord
-	mkdirSync(root, { recursive: true, mode: 0o700 })
-	writeFileSync(noticePath(root, record.sessionId), `${JSON.stringify(stored, null, "\t")}\n`, { mode: 0o600 })
+	return appendNoticeEntry(root, stored, {
+		expectedRevision: options.expectedRevision ?? record.revision,
+		writer: options.writer,
+		nowMs: options.nowMs,
+	})
 }
 
 /** Every record in the notice store; a missing directory means nothing is pending, which is not a failure. */
@@ -378,7 +499,7 @@ export function readNoticeRecords(root: string): NoticeRecordScan {
 	return { records, failures: stored.failures }
 }
 
-/** Reads every valid record, pending and closed, so reconciliation never reopens a resolved obligation. */
+/** Reads every latest record, pending and closed, so reconciliation never reopens a resolved obligation. */
 function readStoredRecords(root: string): { all: StoredNoticeRecord[]; failures: NoticeRecordFailure[] } {
 	const failures: NoticeRecordFailure[] = []
 	let names: string[]
@@ -389,15 +510,306 @@ function readStoredRecords(root: string): { all: StoredNoticeRecord[]; failures:
 		throw error
 	}
 	const all: StoredNoticeRecord[] = []
-	for (const name of names.filter((entry) => entry.endsWith(RECORD_SUFFIX)).sort()) {
-		const record = readRecord(join(root, name))
-		if (record === undefined) {
+	for (const name of names.filter((entry) => entry.endsWith(LOG_SUFFIX)).sort()) {
+		try {
+			const entries = loadNoticeLog(join(root, name))
+			const latest = entries.at(-1)
+			if (latest === undefined) {
+				failures.push({ scope: name, cause: "el aviso pendiente no se puede leer" })
+				continue
+			}
+			all.push(latest)
+		} catch {
 			failures.push({ scope: name, cause: "el aviso pendiente no se puede leer" })
-			continue
 		}
-		all.push(record)
 	}
 	return { all, failures }
+}
+
+interface CachedNoticeLog {
+	ino: number
+	size: number
+	mtimeMs: number
+	entries: StoredNoticeRecord[]
+}
+
+/** Parsed logs kept in memory and validated by stat, so a turn reads each changed log once, not once per notice. */
+const NOTICE_LOG_CACHE = new Map<string, CachedNoticeLog>()
+
+function loadNoticeLog(file: string): StoredNoticeRecord[] {
+	const stat = statSync(file)
+	const cached = NOTICE_LOG_CACHE.get(file)
+	if (cached !== undefined && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+		return cached.entries
+	}
+	const text = readFileSync(file, "utf8")
+	const entries: StoredNoticeRecord[] = []
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim()
+		if (trimmed.length === 0) continue
+		const parsed = JSON.parse(trimmed) as unknown
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("entrada ilegible")
+		const record = parseStoredRecord(parsed as Record<string, unknown>)
+		if (record === undefined) throw new Error("entrada ilegible")
+		entries.push(record)
+	}
+	if (entries.length === 0) throw new Error("log de avisos vacío")
+	NOTICE_LOG_CACHE.set(file, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, entries })
+	return entries
+}
+
+function latestStoredRecord(file: string): StoredNoticeRecord | undefined {
+	try {
+		return loadNoticeLog(file).at(-1)
+	} catch {
+		return undefined
+	}
+}
+
+/** Appends one revision to a session log with compare-and-swap, fencing and bounded compaction (S16, S18). */
+function appendNoticeEntry(root: string, record: StoredNoticeRecord, options: NoticeWriteOptions): boolean {
+	mkdirSync(root, { recursive: true, mode: 0o700 })
+	if (options.writer !== undefined) {
+		const nowMs = options.nowMs ?? options.writer.heartbeatAtMs
+		if (!verifyNoticeWriter(root, options.writer, nowMs)) {
+			throw new Error("escritura rechazada: fencing del almacén de avisos vencido o reemplazado")
+		}
+	}
+	const file = noticePath(root, record.sessionId)
+	let entries: StoredNoticeRecord[] = []
+	try {
+		entries = [...loadNoticeLog(file)]
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+	}
+	const current = entries.at(-1)
+	const currentRevision = current?.revision ?? 0
+	if (options.expectedRevision !== undefined && options.expectedRevision !== currentRevision) return false
+	if (
+		current !== undefined &&
+		(current.status === "resolved" || current.status === "dead-letter") &&
+		record.status === "pending"
+	) {
+		return false
+	}
+	const next: StoredNoticeRecord = { ...record, revision: currentRevision + 1 }
+	entries.push(next)
+	if (entries.length > NOTICE_LOG_MAX_ENTRIES) entries = entries.slice(-NOTICE_LOG_KEEP_ENTRIES)
+	writeNoticeLogAtomic(file, entries)
+	return true
+}
+
+function writeNoticeLogAtomic(file: string, entries: readonly StoredNoticeRecord[]): void {
+	const content = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`
+	writeFileAtomicSync(file, content, 0o600)
+	const stat = statSync(file)
+	NOTICE_LOG_CACHE.set(file, {
+		ino: stat.ino,
+		size: stat.size,
+		mtimeMs: stat.mtimeMs,
+		entries: [...entries],
+	})
+}
+
+/** Crash-consistent write: temporary file, fsync and atomic rename, never writing the destination in place (S17). */
+export function writeFileAtomicSync(target: string, content: string, mode = 0o600): void {
+	const temp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+	let fd: number | undefined
+	try {
+		fd = openSync(temp, "wx", mode)
+		const data = Buffer.from(content, "utf8")
+		let offset = 0
+		while (offset < data.length) offset += writeSync(fd, data, offset, data.length - offset)
+		fsyncSync(fd)
+		closeSync(fd)
+		fd = undefined
+		renameSync(temp, target)
+		try {
+			const dirFd = openSync(dirname(target), "r")
+			try {
+				fsyncSync(dirFd)
+			} finally {
+				closeSync(dirFd)
+			}
+		} catch {
+			// Directory fsync is best-effort on platforms that do not support it.
+		}
+	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd)
+			} catch {
+				// Ignore cleanup failures while surfacing the original error.
+			}
+		}
+		try {
+			if (existsSync(temp)) unlinkSync(temp)
+		} catch {
+			// Same as above: never hide the failure that aborted the write.
+		}
+		throw error
+	}
+}
+
+/** Writes or renews the liveness lease of one session with heartbeat and TTL (S15). */
+export function heartbeatSessionLease(
+	root: string,
+	sessionId: string,
+	nowMs: number,
+	ttlMs = NOTICE_LEASE_TTL_MS,
+): SessionLease {
+	const lease: SessionLease = {
+		schema: NOTICE_LEASE_SCHEMA,
+		sessionId,
+		heartbeatAtMs: nowMs,
+		ttlMs,
+		expiresAtMs: nowMs + ttlMs,
+	}
+	const dir = join(root, ".leases")
+	mkdirSync(dir, { recursive: true, mode: 0o700 })
+	writeFileAtomicSync(leasePath(root, sessionId), `${JSON.stringify(lease)}\n`, 0o600)
+	return lease
+}
+
+/** Reads one session lease; an absent or unreadable lease is not live. */
+export function readSessionLease(root: string, sessionId: string): SessionLease | undefined {
+	return readSessionLeases(root).get(sessionId)
+}
+
+/** Reads every valid session lease in the store. */
+export function readSessionLeases(root: string): Map<string, SessionLease> {
+	const leases = new Map<string, SessionLease>()
+	let names: string[]
+	try {
+		names = readdirSync(join(root, ".leases"))
+	} catch {
+		return leases
+	}
+	for (const name of names.filter((entry) => entry.endsWith(LEASE_SUFFIX))) {
+		try {
+			const parsed = JSON.parse(readFileSync(join(root, ".leases", name), "utf8")) as Record<string, unknown>
+			if (parsed.schema !== NOTICE_LEASE_SCHEMA) continue
+			const sessionId = text(parsed.sessionId)
+			const heartbeatAtMs = parsed.heartbeatAtMs
+			const ttlMs = parsed.ttlMs
+			const expiresAtMs = parsed.expiresAtMs
+			if (
+				sessionId === undefined ||
+				typeof heartbeatAtMs !== "number" ||
+				!Number.isFinite(heartbeatAtMs) ||
+				typeof ttlMs !== "number" ||
+				!Number.isFinite(ttlMs) ||
+				typeof expiresAtMs !== "number" ||
+				!Number.isFinite(expiresAtMs)
+			) {
+				continue
+			}
+			leases.set(sessionId, { schema: NOTICE_LEASE_SCHEMA, sessionId, heartbeatAtMs, ttlMs, expiresAtMs })
+		} catch {
+			// An unreadable lease is treated as expired, never as live.
+		}
+	}
+	return leases
+}
+
+/** Whether a lease is still live at `nowMs`: liveness expires with its TTL, never inferred from file existence. */
+export function isLeaseLive(lease: SessionLease | undefined, nowMs: number): boolean {
+	if (lease === undefined) return false
+	return Number.isFinite(lease.expiresAtMs) && nowMs < lease.expiresAtMs
+}
+
+/** Live sessions: one per worktree/cwd, only when the newest session's lease has not expired (S15). */
+export function liveSessionIdsWithLeases(
+	sessions: readonly SessionState[],
+	leases: ReadonlyMap<string, SessionLease>,
+	nowMs: number,
+): Set<string> {
+	const newestByTab = new Map<string, SessionState>()
+	for (const session of sessions) {
+		const key = tabWorktreeOf(session)
+		const current = newestByTab.get(key)
+		if (current === undefined || session.sessionId > current.sessionId) newestByTab.set(key, session)
+	}
+	const live = new Set<string>()
+	for (const session of newestByTab.values()) {
+		if (isLeaseLive(leases.get(session.sessionId), nowMs)) live.add(session.sessionId)
+	}
+	return live
+}
+
+/** Acquires the single-writer fencing lease of a notice store; another active owner is fenced out (S16). */
+export function acquireNoticeWriter(
+	root: string,
+	ownerId: string,
+	nowMs: number,
+	ttlMs = NOTICE_WRITER_TTL_MS,
+): NoticeWriterLease | undefined {
+	mkdirSync(root, { recursive: true, mode: 0o700 })
+	const existing = readNoticeWriter(root)
+	const active = existing !== undefined && existing.expiresAtMs > nowMs
+	if (active && existing.ownerId !== ownerId) return undefined
+	const fencingToken = active && existing !== undefined ? existing.fencingToken : (existing?.fencingToken ?? 0) + 1
+	const lease: NoticeWriterLease = {
+		schema: NOTICE_WRITER_SCHEMA,
+		ownerId,
+		fencingToken,
+		heartbeatAtMs: nowMs,
+		expiresAtMs: nowMs + ttlMs,
+	}
+	writeFileAtomicSync(writerPath(root), `${JSON.stringify(lease)}\n`, 0o600)
+	return lease
+}
+
+/** Verifies that the given fencing lease is still the current, unexpired writer of the store (S16). */
+export function verifyNoticeWriter(root: string, writer: NoticeWriterLease, nowMs: number): boolean {
+	const existing = readNoticeWriter(root)
+	if (existing === undefined) return false
+	return (
+		existing.ownerId === writer.ownerId &&
+		existing.fencingToken === writer.fencingToken &&
+		existing.expiresAtMs > nowMs
+	)
+}
+
+const PROCESS_WRITER_OWNER = `pid-${process.pid}-${Math.random().toString(36).slice(2, 10)}`
+
+/** The writer lease used by this process's monitor operations, shared so they do not fence each other out. */
+export function acquireMonitorNoticeWriter(root: string, nowMs: number): NoticeWriterLease | undefined {
+	return acquireNoticeWriter(root, PROCESS_WRITER_OWNER, nowMs, NOTICE_WRITER_TTL_MS)
+}
+
+function readNoticeWriter(root: string): NoticeWriterLease | undefined {
+	try {
+		const parsed = JSON.parse(readFileSync(writerPath(root), "utf8")) as Record<string, unknown>
+		if (parsed.schema !== NOTICE_WRITER_SCHEMA) return undefined
+		const ownerId = text(parsed.ownerId)
+		const fencingToken = parsed.fencingToken
+		const heartbeatAtMs = parsed.heartbeatAtMs
+		const expiresAtMs = parsed.expiresAtMs
+		if (
+			ownerId === undefined ||
+			typeof fencingToken !== "number" ||
+			!Number.isFinite(fencingToken) ||
+			typeof heartbeatAtMs !== "number" ||
+			!Number.isFinite(heartbeatAtMs) ||
+			typeof expiresAtMs !== "number" ||
+			!Number.isFinite(expiresAtMs)
+		) {
+			return undefined
+		}
+		return { schema: NOTICE_WRITER_SCHEMA, ownerId, fencingToken, heartbeatAtMs, expiresAtMs }
+	} catch {
+		return undefined
+	}
+}
+
+function writerPath(root: string): string {
+	return join(root, ".writer.json")
+}
+
+function leasePath(root: string, sessionId: string): string {
+	const name = sessionName(sessionId)
+	return join(root, ".leases", `${name}${LEASE_SUFFIX}`)
 }
 
 /** The pending notices one orchestrator session must re-inject, in deterministic order. */
@@ -442,12 +854,21 @@ export function deliverNoticeRecords(
 				escalatedToHuman: true,
 				evidence,
 			}
-			closeNoticeRecord(root, notice, closure)
+			const closed = closeNoticeRecord(root, notice, closure, {
+				expectedRevision: notice.revision,
+				writer: acquireMonitorNoticeWriter(root, nowMs),
+				nowMs,
+			})
+			if (!closed) continue
 			deadLettered.push({ ...notice, ...closure, status: "dead-letter" } as DeadLetteredNoticeRecord)
 			continue
 		}
 		const updated: IdleNoticeRecord = { ...notice, deliveryAttempts: attempts + 1, lastDeliveredAtMs: nowMs }
-		publishNoticeRecord(root, updated)
+		publishNoticeRecord(root, updated, {
+			expectedRevision: notice.revision,
+			writer: acquireMonitorNoticeWriter(root, nowMs),
+			nowMs,
+		})
 		delivered.push(updated)
 	}
 	return { delivered, deadLettered }
@@ -477,9 +898,11 @@ export function formatNoticeReminder(notices: readonly IdleNoticeRecord[], comma
 			const worktree = notice.worktree === undefined ? "" : ` · worktree ${notice.worktree}`
 			const lastStep = boundedLine(notice.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
 			const issue = notice.issue === undefined ? "no disponible" : `#${notice.issue}`
-			const branch = boundedLine(notice.branch, NOTICE_FIELD_MAX) ?? "no disponible"
-			const lastCommit = boundedLine(notice.lastCommit, NOTICE_COMMIT_MAX) ?? "no disponible"
-			const dirty = notice.dirty === undefined ? "no disponible" : String(notice.dirty)
+			const gitCause = boundedLine(notice.gitError, NOTICE_FIELD_MAX)
+			const unavailable = gitCause === undefined ? "no disponible" : `no disponible (${gitCause})`
+			const branch = boundedLine(notice.branch, NOTICE_FIELD_MAX) ?? unavailable
+			const lastCommit = boundedLine(notice.lastCommit, NOTICE_COMMIT_MAX) ?? unavailable
+			const dirty = notice.dirty === undefined ? unavailable : String(notice.dirty)
 			const lastAssistant = boundedLine(notice.lastAssistant, NOTICE_TEXT_MAX) ?? "no disponible"
 			const action =
 				notice.subdivide === true
@@ -497,12 +920,39 @@ export function formatNoticeReminder(notices: readonly IdleNoticeRecord[], comma
 		.join("\n\n")
 }
 
+/** In-memory, per-activation cache of the read-only git evidence, keyed by session and worktree (S20). */
+export interface GitEvidenceCache {
+	get(key: string, nowMs: number): NoticeEvidence | undefined
+	set(key: string, nowMs: number, evidence: NoticeEvidence): void
+}
+
+/** Creates a bounded-TTL git evidence cache that lives only in process memory, never on disk (S20). */
+export function createGitEvidenceCache(ttlMs: number): GitEvidenceCache {
+	const entries = new Map<string, { atMs: number; evidence: NoticeEvidence }>()
+	return {
+		get(key, nowMs) {
+			const entry = entries.get(key)
+			if (entry === undefined || nowMs - entry.atMs >= ttlMs) return undefined
+			return { ...entry.evidence }
+		},
+		set(key, nowMs, evidence) {
+			entries.set(key, { atMs: nowMs, evidence: { ...evidence } })
+		},
+	}
+}
+
 /**
  * Reads the bounded evidence for one stuck session: the issue number in its worktree path, its last step, the last
  * assistant line and read-only git evidence (branch, last commit subject, dirty path count) from the worktree. Every
- * failed read leaves its field undefined so the reminder says "no disponible" and the notice is still produced.
+ * failed read leaves its field undefined so the reminder says "no disponible" with its cause and the notice is still
+ * produced. Git evidence is cached in memory per session and worktree for the cache TTL (S20).
  */
-export async function collectNoticeEvidence(session: SessionState, exec: Exec): Promise<NoticeEvidence> {
+export async function collectNoticeEvidence(
+	session: SessionState,
+	exec: Exec,
+	cache?: GitEvidenceCache,
+	nowMs = Date.now(),
+): Promise<NoticeEvidence> {
 	const evidence: NoticeEvidence = {}
 	const issue = issueNumberOf(session.worktree) ?? issueNumberOf(session.cwd)
 	if (issue !== undefined) evidence.issue = issue
@@ -512,19 +962,33 @@ export async function collectNoticeEvidence(session: SessionState, exec: Exec): 
 	if (lastAssistant !== undefined) evidence.lastAssistant = lastAssistant
 	const worktree = session.worktree ?? session.cwd
 	if (worktree === undefined || worktree.length === 0) return evidence
-	const [branchOut, commitOut, statusOut] = await Promise.all([
+	const key = `${session.sessionId}\u0000${worktree}`
+	const cached = cache?.get(key, nowMs)
+	if (cached !== undefined) return { ...evidence, ...cached }
+	const [branchResult, commitResult, statusResult] = await Promise.all([
 		readGit(exec, worktree, ["rev-parse", "--abbrev-ref", "HEAD"]),
 		readGit(exec, worktree, ["log", "-1", "--format=%s"]),
 		readGit(exec, worktree, ["status", "--porcelain"]),
 	])
-	const branch = boundedLine(branchOut, NOTICE_FIELD_MAX)
-	if (branch !== undefined) evidence.branch = branch
-	const lastCommit = boundedLine(commitOut, NOTICE_COMMIT_MAX)
-	if (lastCommit !== undefined) evidence.lastCommit = lastCommit
-	if (statusOut !== undefined) {
-		evidence.dirty = statusOut.split("\n").filter((line) => line.trim().length > 0).length
+	const gitEvidence: NoticeEvidence = {}
+	const causes: string[] = []
+	const branch = boundedLine(branchResult.stdout, NOTICE_FIELD_MAX)
+	if (branch !== undefined) gitEvidence.branch = branch
+	else if (branchResult.cause !== undefined) causes.push(branchResult.cause)
+	const lastCommit = boundedLine(commitResult.stdout, NOTICE_COMMIT_MAX)
+	if (lastCommit !== undefined) gitEvidence.lastCommit = lastCommit
+	else if (commitResult.cause !== undefined) causes.push(commitResult.cause)
+	if (statusResult.stdout !== undefined) {
+		gitEvidence.dirty = statusResult.stdout.split("\n").filter((line) => line.trim().length > 0).length
+	} else if (statusResult.cause !== undefined) {
+		causes.push(statusResult.cause)
 	}
-	return evidence
+	if (causes.length > 0) {
+		const cause = boundedLine([...new Set(causes)].join("; "), NOTICE_TEXT_MAX)
+		if (cause !== undefined) gitEvidence.gitError = cause
+	}
+	cache?.set(key, nowMs, gitEvidence)
+	return { ...evidence, ...gitEvidence }
 }
 
 /** Parses `issue-<n>-...` (or `issue-<n>`) from a worktree path, when the path carries one. */
@@ -536,30 +1000,29 @@ export function issueNumberOf(path: string | undefined): number | undefined {
 	return Number.isSafeInteger(issue) && issue > 0 ? issue : undefined
 }
 
-async function readGit(exec: Exec, cwd: string, args: readonly string[]): Promise<string | undefined> {
+async function readGit(exec: Exec, cwd: string, args: readonly string[]): Promise<{ stdout?: string; cause?: string }> {
 	try {
 		const result = await exec("git", args, { cwd, timeoutMs: NOTICE_GIT_TIMEOUT_MS })
-		if (result.error !== undefined || result.status !== 0) return undefined
-		return result.stdout
-	} catch {
-		return undefined
+		if (result.error !== undefined || result.status !== 0) {
+			const cause = firstLine(result.error?.message ?? result.stderr) || `git ${args[0] ?? ""} falló`
+			return { cause }
+		}
+		return { stdout: result.stdout }
+	} catch (error) {
+		return { cause: causeOf(error) }
 	}
+}
+
+function sessionName(sessionId: string): string {
+	const name = sessionId.replace(/[^A-Za-z0-9._-]/g, "_")
+	return name.length > 0 ? name : "sin-id"
 }
 
 function noticePath(root: string, sessionId: string): string {
-	const name = sessionId.replace(/[^A-Za-z0-9._-]/g, "_")
-	return join(root, `${name.length > 0 ? name : "sin-id"}${RECORD_SUFFIX}`)
+	return join(root, `${sessionName(sessionId)}${LOG_SUFFIX}`)
 }
 
-function readRecord(file: string): StoredNoticeRecord | undefined {
-	let parsed: unknown
-	try {
-		parsed = JSON.parse(readFileSync(file, "utf8"))
-	} catch {
-		return undefined
-	}
-	if (parsed === null || typeof parsed !== "object") return undefined
-	const record = parsed as Record<string, unknown>
+function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord | undefined {
 	const status = record.status
 	if (record.schema !== NOTICE_RECORD_SCHEMA) return undefined
 	if (status !== "pending" && status !== "auto-resolved" && status !== "resolved" && status !== "dead-letter") {
@@ -624,6 +1087,12 @@ function readRecord(file: string): StoredNoticeRecord | undefined {
 	if (typeof lastDeliveredAtMs === "number" && Number.isFinite(lastDeliveredAtMs)) {
 		base.lastDeliveredAtMs = lastDeliveredAtMs
 	}
+	const revision = record.revision
+	if (typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0) base.revision = revision
+	const sessionFile = text(record.sessionFile)
+	if (sessionFile !== undefined) base.sessionFile = sessionFile
+	const gitError = boundedLine(text(record.gitError), NOTICE_TEXT_MAX)
+	if (gitError !== undefined) base.gitError = gitError
 	if (status === "pending") return { ...base, status: "pending" }
 	const closedAtMs = record.closedAtMs
 	if (typeof closedAtMs !== "number" || !Number.isFinite(closedAtMs)) return undefined

@@ -85,14 +85,22 @@ import {
 } from "./lib/monitor.ts"
 import {
 	collectNoticeEvidence,
+	createGitEvidenceCache,
 	deliverNoticeRecords,
 	formatDeadLetterEscalation,
 	formatNoticeReminder,
+	heartbeatSessionLease,
+	isLeaseLive,
 	issueNumberOf,
+	NOTICE_GIT_CACHE_TTL_ENV,
+	NOTICE_GIT_CACHE_TTL_MS,
+	NOTICE_LEASE_TTL_ENV,
+	NOTICE_LEASE_TTL_MS,
 	NOTICE_MESSAGE_TYPE,
 	noticesFor,
 	readNoticeMaxRetries,
 	readNoticeRecords,
+	readSessionLeases,
 	resolveNoticeRoot,
 	syncNoticeRecords,
 	type IdleNoticeRecord,
@@ -229,6 +237,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const progressRoot = resolveProgressRoot({ env, sessionsRoot })
 	const noticeRoot = resolveNoticeRoot({ env, sessionsRoot })
 	const tasksRoot = resolveSubagentTasksRoot({ env, homeDir: env.HOME })
+	const leaseTtlMs = readIntervalMs(env, NOTICE_LEASE_TTL_ENV, NOTICE_LEASE_TTL_MS)
+	// S20: git evidence cache lives in this process's memory only, keyed by session and worktree.
+	const gitEvidenceCache = createGitEvidenceCache(readIntervalMs(env, NOTICE_GIT_CACHE_TTL_ENV, NOTICE_GIT_CACHE_TTL_MS))
+	/** Last activity observed per session, so lease heartbeats renew only on a real heartbeat/change (S15). */
+	const observedActivity = new Map<string, number>()
 	// One reader per activation: a session file is parsed again only when it changed.
 	const reader = createSessionStateReader()
 	/** The prompt of this session that is open right now, announced once (S15). */
@@ -294,11 +307,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
-			await syncNotices(scan, delegations, tasks, nowMs, lines)
+			const own = ownSessionId(ctx as SessionContext)
+			await syncNotices(scan, delegations, tasks, nowMs, lines, own)
 
 			for (const failure of scan.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
 
-			const own = ownSessionId(ctx)
 			if (own !== undefined) {
 				try {
 					lines.push(...deliverToOrchestrator(own))
@@ -312,6 +325,36 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		},
 	})
 
+	/** Renews the lease heartbeats this monitor owns and those of sessions that moved (S15). */
+	function touchObservedLeases(scan: SessionStateScan, own: string | undefined, nowMs: number, lines: string[]): void {
+		try {
+			const leases = readSessionLeases(noticeRoot)
+			for (const session of scan.sessions) {
+				const id = session.sessionId
+				const lease = leases.get(id)
+				const previous = observedActivity.get(id)
+				const activityChanged = previous !== undefined && previous !== session.lastActivityMs
+				const expired = lease !== undefined && !isLeaseLive(lease, nowMs)
+				const shouldHeartbeat =
+					id === own ||
+					lease === undefined ||
+					activityChanged ||
+					(expired && session.lastActivityMs > lease.heartbeatAtMs)
+				if (shouldHeartbeat) {
+					heartbeatSessionLease(noticeRoot, id, nowMs, leaseTtlMs)
+					observedActivity.set(id, session.lastActivityMs)
+				} else if (previous === undefined) {
+					observedActivity.set(id, session.lastActivityMs)
+				}
+			}
+			if (own !== undefined && !scan.sessions.some((session) => session.sessionId === own)) {
+				heartbeatSessionLease(noticeRoot, own, nowMs, leaseTtlMs)
+			}
+		} catch (error) {
+			lines.push(degradedLine(COMMAND, errorCause(error)))
+		}
+	}
+
 	/** Keeps one pending notice per live stuck session and clears every resolved, replaced or ghost record. */
 	async function syncNotices(
 		scan: SessionStateScan,
@@ -319,7 +362,9 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		tasks: readonly SubagentTask[],
 		nowMs: number,
 		lines: string[],
+		own?: string,
 	): Promise<void> {
+		touchObservedLeases(scan, own, nowMs, lines)
 		const candidates: NoticeCandidate[] = []
 		for (const session of scan.sessions) {
 			if (session.phase !== "idle" && session.phase !== "stalled") continue
@@ -331,7 +376,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		}
 		try {
 			const synced = await syncNoticeRecords(noticeRoot, candidates, scan.sessions, nowMs, (session) =>
-				collectNoticeEvidence(session, exec),
+				collectNoticeEvidence(session, exec, gitEvidenceCache, nowMs),
 			)
 			for (const failure of synced.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
 		} catch (error) {
@@ -344,7 +389,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	 * the session side is not repeated one extra turn. A scan failure is thrown so the caller reports the single
 	 * "no disponible" line and lets the turn close (S3); a sync failure is returned as a degradation line.
 	 */
-	async function refreshNoticesForTurn(): Promise<string[]> {
+	async function refreshNoticesForTurn(own: string | undefined): Promise<string[]> {
 		const lines: string[] = []
 		const nowMs = now()
 		const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
@@ -357,7 +402,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			delegations = new Map()
 			if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
 		}
-		await syncNotices(scan, delegations, tasks, nowMs, lines)
+		await syncNotices(scan, delegations, tasks, nowMs, lines, own)
 		return lines
 	}
 
@@ -619,7 +664,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			if (!monitor.isActive()) return undefined
 			const own = ownSessionId(ctx)
 			if (own === undefined) return undefined
-			for (const line of await refreshNoticesForTurn()) notify(ctx, line, "warning")
+			for (const line of await refreshNoticesForTurn(own)) notify(ctx, line, "warning")
 			const pendingRead = pendingNoticesFor(own)
 			for (const line of pendingRead.failures) notify(ctx, line, "warning")
 			const notices = deliverPendingNotices(pendingRead.notices, ctx)
@@ -653,7 +698,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				if (!monitor.isActive()) return undefined
 				const own = ownSessionId(ctx)
 				if (own === undefined) return undefined
-				for (const line of await refreshNoticesForTurn()) notify(ctx, line, "warning")
+				for (const line of await refreshNoticesForTurn(own)) notify(ctx, line, "warning")
 				const pendingRead = pendingNoticesFor(own)
 				for (const line of pendingRead.failures) notify(ctx, line, "warning")
 				const notices = deliverPendingNotices(pendingRead.notices, ctx)
