@@ -200,8 +200,12 @@ export async function syncNoticeRecords(
 	nowMs: number,
 	evidenceFor?: (session: SessionState) => Promise<NoticeEvidence>,
 ): Promise<NoticeSyncResult> {
-	const existing = readNoticeRecords(root)
-	const failures = [...existing.failures]
+	const store = readStoredRecords(root)
+	const failures = [...store.failures]
+	const pending = store.all.filter((record): record is IdleNoticeRecord => record.status === "pending")
+	// S8: once a valid decision closed a notice as `resolved`, the same session does not get a new pending notice
+	// on the next tick; the recorded decision is the end of that obligation, not a temporary silence.
+	const resolvedSessions = new Set(store.all.filter((record) => record.status === "resolved").map((record) => record.sessionId))
 	const live = liveSessionIds(sessions)
 	const sessionById = new Map(sessions.map((session) => [session.sessionId, session]))
 	const desired = new Map<string, NoticeCandidate>()
@@ -209,20 +213,21 @@ export async function syncNoticeRecords(
 		const session = candidate.session
 		if (session.phase !== "idle" && session.phase !== "stalled") continue
 		if (!live.has(session.sessionId)) continue
+		if (resolvedSessions.has(session.sessionId)) continue
 		desired.set(session.sessionId, candidate)
 	}
 	// A still-stuck live session whose delegation read failed keeps its existing notice instead of losing its
 	// orchestrator; every other record that is not desired is cleared.
-	for (const record of existing.records) {
+	for (const record of pending) {
 		if (desired.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
 		if (session !== undefined && live.has(session.sessionId) && (session.phase === "idle" || session.phase === "stalled")) {
 			desired.set(record.sessionId, { session, orchestratorSessionId: record.orchestratorSessionId })
 		}
 	}
-	const existingById = new Map(existing.records.map((record) => [record.sessionId, record]))
+	const existingById = new Map(pending.map((record) => [record.sessionId, record]))
 	let cleared = 0
-	for (const record of existing.records) {
+	for (const record of pending) {
 		if (desired.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
 		try {
@@ -293,6 +298,14 @@ export function publishNoticeRecord(root: string, record: IdleNoticeRecord): boo
 }
 
 /**
+ * The closure of a pending notice by a recorded orchestrator decision (S5): it keeps the decision alongside the
+ * original notice record instead of deleting it, so the obligation and why it was discharged stay auditable.
+ */
+export function resolvedClosure(decision: Record<string, unknown>, closedAtMs: number): NoticeClosureInput {
+	return { status: "resolved", closedAtMs, decision }
+}
+
+/**
  * Closes one pending record, keeping a durable closure record: either `auto-resolved` with the observed evidence or
  * `resolved` with the recorded orchestrator decision. A pending notice never vanishes without one of the two (S4).
  */
@@ -304,25 +317,33 @@ export function closeNoticeRecord(root: string, record: IdleNoticeRecord, closur
 
 /** Every record in the notice store; a missing directory means nothing is pending, which is not a failure. */
 export function readNoticeRecords(root: string): NoticeRecordScan {
+	const stored = readStoredRecords(root)
+	const records = stored.all
+		.filter((record): record is IdleNoticeRecord => record.status === "pending")
+		.sort((left, right) => left.sessionId.localeCompare(right.sessionId))
+	return { records, failures: stored.failures }
+}
+
+/** Reads every valid record, pending and closed, so reconciliation never reopens a resolved obligation. */
+function readStoredRecords(root: string): { all: StoredNoticeRecord[]; failures: NoticeRecordFailure[] } {
 	const failures: NoticeRecordFailure[] = []
 	let names: string[]
 	try {
 		names = readdirSync(root)
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { records: [], failures }
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { all: [], failures }
 		throw error
 	}
-	const records: IdleNoticeRecord[] = []
+	const all: StoredNoticeRecord[] = []
 	for (const name of names.filter((entry) => entry.endsWith(RECORD_SUFFIX)).sort()) {
 		const record = readRecord(join(root, name))
 		if (record === undefined) {
 			failures.push({ scope: name, cause: "el aviso pendiente no se puede leer" })
 			continue
 		}
-		// Closed records stay on disk as evidence of how the notice ended; they are no longer pending.
-		if (record.status === "pending") records.push(record)
+		all.push(record)
 	}
-	return { records: records.sort((left, right) => left.sessionId.localeCompare(right.sessionId)), failures }
+	return { all, failures }
 }
 
 /** The pending notices one orchestrator session must re-inject, in deterministic order. */

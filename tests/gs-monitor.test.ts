@@ -126,6 +126,9 @@ function makePi() {
 			used.push(`registerCommand:${name}`)
 			commands.set(name, options)
 		},
+		registerTool(tool: { name: string }) {
+			used.push(`registerTool:${tool.name}`)
+		},
 		on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
 			used.push(`on:${event}`)
 			const registered = handlers.get(event) ?? []
@@ -246,7 +249,7 @@ test("the package manifest lists the aggregator, so installing the package loads
 	assert.equal(existsSync(new URL("../extensions/gs-monitor.ts", import.meta.url)), true)
 })
 
-test("the aggregator registers one command, keeps every alias, and touches no tool surface", () => {
+test("the aggregator registers one command, keeps every alias, and registers only the resolveNotice tool", () => {
 	const store = makeStore()
 	try {
 		const harness = activate({ store })
@@ -259,9 +262,13 @@ test("the aggregator registers one command, keeps every alias, and touches no to
 			5,
 			"one command per monitor plus the aggregator",
 		)
-		assert.equal(harness.pi.used.some((entry) => entry.startsWith("registerTool:")), false)
+		assert.deepEqual(
+			harness.pi.used.filter((entry) => entry.startsWith("registerTool:")),
+			["registerTool:resolveNotice"],
+			"session-monitor registers the resolveNotice decision tool (S5)",
+		)
 		// The only events are the session teardown plus the blocking-prompt lifecycle `session-monitor` announces and
-		// answers (S15-S20); no tool surface is reached from any of them.
+		// answers (S15-S20); the decision tool is the only tool surface.
 		assert.deepEqual([...new Set(harness.pi.used.filter((entry) => entry.startsWith("on:")))].sort(), [
 			"on:before_agent_start",
 			"on:message_start",
