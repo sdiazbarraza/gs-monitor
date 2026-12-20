@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import sessionMonitor from "../extensions/session-monitor.ts"
@@ -14,9 +14,14 @@ const KORU_CWD = "/home/dona/Proyectos/koru"
 const CHILD_CWD = "/home/dona/Proyectos/alfa"
 const WORKTREE_CWD = "/home/dona/Proyectos/alfa-worktrees/feature-x"
 const WORKTREE_ROOT = "/home/dona/Proyectos/alfa"
+const ISSUE_WORKTREE = "/home/dona/Proyectos/alfa-worktrees/issue-42-arreglo"
+const ISSUE_CWD = "/home/dona/Proyectos/alfa-worktrees/issue-42-arreglo/extensions"
 const PROJECT_FOLDER = "--home-dona-Proyectos-alfa--"
 const ORCHESTRATOR = "01a27171-0000-7000-8000-0000000000aa"
 const CHILD = "01a27171-0000-7000-8000-0000000000bb"
+const NEW_CHILD = "01a27171-0000-7000-8000-0000000000cc"
+const NOTICE_SCHEMA = "gs-monitor.notice/v1"
+const NOTICE_MESSAGE_TYPE = "gs-monitor.notice"
 const SOCKET = "unix:/tmp/kitty-test"
 
 const KITTY_TABS = JSON.stringify([
@@ -27,11 +32,12 @@ interface ExecCall {
 	command: string
 	args: string[]
 	timeoutMs?: number
+	cwd?: string
 }
 
 function kittyExec(calls: ExecCall[]): Exec {
 	return async (command, args, options): Promise<ExecResult> => {
-		calls.push({ command, args: [...args], timeoutMs: options?.timeoutMs })
+		calls.push({ command, args: [...args], timeoutMs: options?.timeoutMs, cwd: options?.cwd })
 		if (command === "kitten" && args.includes("ls")) return { status: 0, stdout: KITTY_TABS, stderr: "" }
 		return { status: 1, stdout: "", stderr: "sin transporte" }
 	}
@@ -39,8 +45,42 @@ function kittyExec(calls: ExecCall[]): Exec {
 
 function failingExec(calls: ExecCall[]): Exec {
 	return async (command, args, options): Promise<ExecResult> => {
-		calls.push({ command, args: [...args], timeoutMs: options?.timeoutMs })
+		calls.push({ command, args: [...args], timeoutMs: options?.timeoutMs, cwd: options?.cwd })
 		return { status: 1, stdout: "", stderr: "sin transporte" }
+	}
+}
+
+function gitExec(
+	calls: ExecCall[],
+	responses: { branch?: string; commit?: string; status?: string } = {},
+): Exec {
+	return async (command, args, options): Promise<ExecResult> => {
+		calls.push({ command, args: [...args], timeoutMs: options?.timeoutMs, cwd: options?.cwd })
+		if (command === "git" && args[0] === "rev-parse" && args.includes("--abbrev-ref")) {
+			return { status: 0, stdout: `${responses.branch ?? "main"}\n`, stderr: "" }
+		}
+		if (command === "git" && args[0] === "log") {
+			return { status: 0, stdout: `${responses.commit ?? "último commit"}\n`, stderr: "" }
+		}
+		if (command === "git" && args[0] === "status") {
+			return { status: 0, stdout: responses.status ?? "", stderr: "" }
+		}
+		return { status: 1, stdout: "", stderr: "sin transporte" }
+	}
+}
+
+/** The monitor never closes, answers, kills or respawns anything; the only external calls are read-only git reads. */
+function assertNoActions(calls: ExecCall[]): void {
+	for (const call of calls) {
+		assert.equal(call.command, "git", `unexpected external command: ${call.command}`)
+		assert.ok(
+			["rev-parse", "log", "status"].includes(call.args[0] ?? ""),
+			`unexpected git command: ${call.args.join(" ")}`,
+		)
+		assert.ok(
+			typeof call.timeoutMs === "number" && call.timeoutMs > 0 && call.timeoutMs <= 5000,
+			`git read must be bounded by a timeout, got ${String(call.timeoutMs)}`,
+		)
 	}
 }
 
@@ -162,9 +202,11 @@ function makePi() {
 		async run(name: string, args: string, ctx: unknown) {
 			await commands.get(name)?.handler(args, ctx)
 		},
-		async emit(event: string, payload: unknown, ctx: unknown) {
-			for (const handler of handlers.get(event) ?? []) await handler(payload, ctx)
+		async emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]> {
+			const results: unknown[] = []
+			for (const handler of handlers.get(event) ?? []) results.push(await handler(payload, ctx))
 			await flush()
+			return results
 		},
 	}
 }
@@ -175,6 +217,7 @@ interface Store {
 	tasks: string
 	prompts: string
 	progress: string
+	notices: string
 	/** The session file of one persona session, with the entries the report reads. */
 	writeSession(options: {
 		sessionId: string
@@ -183,6 +226,7 @@ interface Store {
 		name?: string
 		worktree?: string
 		openTool?: string
+		assistantText?: string
 		ask?: { question: string; options: { label: string }[] }
 		mtimeMs?: number
 	}): string
@@ -203,6 +247,7 @@ function makeStore(): Store {
 	const tasks = join(base, "tasks")
 	const prompts = join(base, "prompts")
 	const progress = join(base, "progress")
+	const notices = join(base, "notices")
 	mkdirSync(join(sessions, PROJECT_FOLDER), { recursive: true })
 	mkdirSync(tasks, { recursive: true })
 	return {
@@ -211,9 +256,10 @@ function makeStore(): Store {
 		tasks,
 		prompts,
 		progress,
+		notices,
 		writeSession(options) {
 			const cwd = options.cwd ?? CHILD_CWD
-			const file = join(sessions, PROJECT_FOLDER, `${CHILD}.jsonl`)
+			const file = join(sessions, PROJECT_FOLDER, `${options.sessionId}.jsonl`)
 			const entries: Record<string, unknown>[] = []
 			let parentId: string | null = null
 			const add = (entry: Record<string, unknown>): void => {
@@ -229,6 +275,13 @@ function makeStore(): Store {
 				if (options.worktree !== undefined) {
 					add({ type: "custom", customType: "gentle-pi.session-worktree/v1", data: { root: options.worktree } })
 				}
+			}
+			if (options.assistantText !== undefined) {
+				add({
+					type: "message",
+					timestamp: new Date(NOW).toISOString(),
+					message: { role: "assistant", content: [{ type: "text", text: options.assistantText }] },
+				})
 			}
 			if (options.ask !== undefined) {
 				add({
@@ -310,7 +363,12 @@ interface Activation {
 
 async function activate(
 	store: Store,
-	options: { sessionId?: string; file?: string | undefined; extraEnv?: Record<string, string | undefined> } = {},
+	options: {
+		sessionId?: string
+		file?: string | undefined
+		extraEnv?: Record<string, string | undefined>
+		exec?: (calls: ExecCall[]) => Exec
+	} = {},
 ): Promise<Activation> {
 	const ui = makeUI()
 	const timers = makeTimers()
@@ -323,9 +381,10 @@ async function activate(
 			GS_MONITOR_SUBAGENT_TASKS_DIR: store.tasks,
 			GS_MONITOR_PROMPTS_DIR: store.prompts,
 			GS_MONITOR_PROGRESS_DIR: store.progress,
+			GS_MONITOR_NOTICES_DIR: store.notices,
 			...options.extraEnv,
 		},
-		exec: kittyExec(calls),
+		exec: (options.exec ?? kittyExec)(calls),
 		timers: timers.timers,
 		now: () => clock.now,
 		sleep: async () => {},
@@ -421,7 +480,7 @@ test("a state change delivers exactly one progress report with the task, the las
 		const first = reports(harness.pi)
 		assert.equal(first.length, 1, `expected one report, got ${JSON.stringify(first)}`)
 		const report = first[0] ?? ""
-		assert.match(report, /^session-monitor · avance de ada · /)
+		assert.match(report, /^\[session-ada\]\n\nsession-monitor · avance de ada · /)
 		assert.match(report, /arreglar el login/)
 		assert.match(report, /último paso: edit/)
 		assert.match(report, /espera decisión: no/)
@@ -527,6 +586,132 @@ test("a session with no delegation has no orchestrator to report to", async () =
 	}
 })
 
+test("a tab session with no delegation reports to the orchestrator persona session of its project", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", name: "noticias", openTool: "edit" })
+		const orchestratorFile = join(store.sessions, PROJECT_FOLDER, `${ORCHESTRATOR}.jsonl`)
+		const orchestrator = [
+			{ type: "session", version: 3, id: ORCHESTRATOR, timestamp: new Date(NOW).toISOString(), cwd: CHILD_CWD },
+			{ type: "custom", customType: "pi-session-personas-gs.persona", data: { id: "orquestador" }, id: "e1", parentId: null },
+		]
+		writeFileSync(orchestratorFile, `${orchestrator.map((entry) => JSON.stringify(entry)).join("\n")}\n`)
+		utimesSync(orchestratorFile, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		const harness = await activate(store)
+
+		const report = reports(harness.pi)[0] ?? ""
+		assert.match(report, /^\[session-polar\]\n\n/)
+		assert.match(report, /avance de polar/)
+		assert.match(report, new RegExp(`sesión ${CHILD}`))
+		assert.equal(existsSync(join(store.progress, `${CHILD}.json`)), true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session idle past five minutes is still reported as stuck and asks whether to interrupt it", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", name: "tarea vieja", mtimeMs: NOW - 8 * 60_000 })
+		const orchestratorFile = join(store.sessions, PROJECT_FOLDER, `${ORCHESTRATOR}.jsonl`)
+		const orchestrator = [
+			{ type: "session", version: 3, id: ORCHESTRATOR, timestamp: new Date(NOW).toISOString(), cwd: CHILD_CWD },
+			{ type: "custom", customType: "pi-session-personas-gs.persona", data: { id: "orquestador" }, id: "e1", parentId: null },
+		]
+		writeFileSync(orchestratorFile, `${orchestrator.map((entry) => JSON.stringify(entry)).join("\n")}\n`)
+		utimesSync(orchestratorFile, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		const harness = await activate(store)
+
+		const first = reports(harness.pi)
+		assert.equal(first.length, 1, `expected the idle session to still be reported, got ${JSON.stringify(first)}`)
+		const report = first[0] ?? ""
+		assert.match(report, /avance de polar/)
+		assert.match(report, /evento: detenida/)
+		assert.match(report, /en idle/)
+		assert.match(report, /8 min sin avance/)
+		assert.match(report, /interrumpir/)
+		assert.equal(existsSync(join(store.progress, `${CHILD}.json`)), true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session stuck inside a call past the threshold is still reported and asks whether to interrupt it", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "build largo", openTool: "bash", mtimeMs: NOW - 8 * 60_000 })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+
+		const first = reports(harness.pi)
+		assert.equal(first.length, 1, `expected the stuck session to still be reported, got ${JSON.stringify(first)}`)
+		const report = first[0] ?? ""
+		assert.match(report, /evento: detenida/)
+		assert.match(report, /pegado dentro de una llamada/)
+		assert.match(report, /interrumpir/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an open gentle_review consent prompt reports the session as waiting for a decision and presses no key", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "revisión", openTool: "gentle_review" })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+
+		const first = reports(harness.pi)
+		assert.equal(first.length, 1)
+		assert.match(first[0] ?? "", /espera decisión: sí/)
+		assert.deepEqual(
+			harness.calls.filter((call) => call.args.includes("send-key") || call.args.includes("send-keys")),
+			[],
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("orchestrator-answerable blocking prompts are reported as waiting and never answered by the monitor", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "fuera del worktree", openTool: "read" })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const child = await activate(store, { sessionId: CHILD, file, extraEnv: { KITTY_WINDOW_ID: "8" } })
+		await child.pi.emit(
+			"ui_prompt_start",
+			{ type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "Allow access outside the session worktree?" },
+			child.ctx,
+		)
+		const keyCalls = (): ExecCall[] =>
+			child.calls.filter((call) => call.args.includes("send-key") || call.args.includes("send-keys"))
+		assert.deepEqual(keyCalls(), [])
+
+		const orchestrator = await activate(store)
+		const delivered = promptMessages(orchestrator.pi)
+		assert.equal(delivered.length, 1)
+		assert.match(delivered[0] ?? "", /Allow access outside the session worktree\?/)
+		assert.match(delivered[0] ?? "", /alternativas: 1 Yes · 2 No/)
+		assert.match(reports(orchestrator.pi).at(-1) ?? "", /espera decisión: sí/)
+
+		await child.pi.emit("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt" }, child.ctx)
+		child.clock.now = NOW + 30_000
+		await child.pi.emit(
+			"ui_prompt_start",
+			{ type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "Authorize foreign clone subagent" },
+			child.ctx,
+		)
+		const waiting = JSON.parse(readFileSync(join(store.progress, `${CHILD}.json`), "utf8")) as { waiting?: boolean }
+		assert.equal(waiting.waiting, true)
+		await orchestrator.timers.tick()
+		assert.match(promptMessages(orchestrator.pi).at(-1) ?? "", /Authorize foreign clone subagent/)
+		assert.deepEqual(keyCalls(), [])
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 test("the last observed step falls back to the task record when the session file records none", async () => {
 	const store = makeStore()
 	try {
@@ -621,6 +806,501 @@ test("delivery into another session's context is a custom message that never for
 		const details = sent[0]?.message.details as { gsMonitor?: { sessionId?: string; orchestratorSessionId?: string } } | undefined
 		assert.equal(details?.gsMonitor?.sessionId, CHILD)
 		assert.equal(details?.gsMonitor?.orchestratorSessionId, ORCHESTRATOR)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+
+// ---------------------------------------------------------------- wardog: pending idle notices
+
+test("a stuck session keeps one pending notice record with sessionId, persona, tab/worktree and minutes idle", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "tarea vieja",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		assert.equal(existsSync(noticePath), true, "expected a pending notice record for the stuck session")
+		const record = JSON.parse(readFileSync(noticePath, "utf8")) as Record<string, unknown>
+		assert.equal(record.schema, NOTICE_SCHEMA)
+		assert.equal(record.status, "pending")
+		assert.equal(record.sessionId, CHILD)
+		assert.equal(record.persona, "polar")
+		assert.equal(record.tab, WORKTREE_ROOT)
+		assert.equal(record.worktree, WORKTREE_ROOT)
+		assert.equal(record.cwd, WORKTREE_CWD)
+		assert.equal(record.orchestratorSessionId, ORCHESTRATOR)
+		assert.ok(Number(record.minutes) >= 8, `expected minutes idle, got ${String(record.minutes)}`)
+
+		// It is not a one-shot notice message: the reminder waits for the next orchestrator turn.
+		assert.deepEqual(
+			harness.pi.sent.filter((entry) => entry.message.customType === NOTICE_MESSAGE_TYPE),
+			[],
+		)
+		// Existing progress report behaviour is preserved.
+		assert.equal(reports(harness.pi).length, 1)
+		// The monitor never closes, kills, respawns or answers anything.
+		assertNoActions(harness.calls)
+
+		// Bounded: one record per stuck session, unchanged across cycles.
+		await harness.timers.tick()
+		assert.deepEqual(readdirSync(store.notices), [`${CHILD}.json`])
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice is re-injected on every orchestrator turn and blocks ending the turn until resolved", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const first = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string; display?: boolean } }
+			| undefined
+		assert.equal(first?.message?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(first?.message?.display, true)
+		const content = String(first?.message?.content ?? "")
+		assert.match(content, new RegExp(CHILD))
+		assert.match(content, /polar/)
+		assert.match(content, /herdr tab close <tab>/)
+		assert.match(content, /gs-tab polar/)
+		assert.match(content, new RegExp(WORKTREE_ROOT))
+		assert.match(content, /orchestrator_send_message/)
+		// S8: the reminder names the exact missing tool call once.
+		assert.equal(content.split("resolveNotice").length - 1, 1, `expected resolveNotice once in: ${content}`)
+
+		// Deterministic and repeated: every orchestrator turn gets the same reminder while pending.
+		const second = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.equal(second?.message?.content, content)
+
+		// A turn that tries to end while the notice is still pending is continued with the reminder.
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const ended = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0] as
+			| { continue?: boolean; entries?: { type?: string; customType?: string; content?: string; display?: boolean }[] }
+			| undefined
+		assert.equal(ended?.continue, true)
+		assert.equal(ended?.entries?.length, 1)
+		const added = ended?.entries?.at(-1)
+		assert.equal(added?.type, "custom_message")
+		assert.equal(added?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(added?.display, true)
+		assert.match(String(added?.content ?? ""), /herdr tab close <tab>/)
+		assert.equal(String(added?.content ?? "").split("resolveNotice").length - 1, 1)
+
+		// S2: tool results no longer skip the guard; every block re-injects exactly once.
+		const mid = (await harness.pi.emit("turn_end", { ...turnEnd, toolResults: [{ toolCallId: "call_1" }] }, harness.ctx))[0] as
+			| { continue?: boolean; entries?: { type?: string; customType?: string; display?: boolean }[] }
+			| undefined
+		assert.equal(mid?.continue, true)
+		assert.equal(mid?.entries?.length, 1)
+		assert.equal(mid?.entries?.at(-1)?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(mid?.entries?.at(-1)?.display, true)
+
+		// S2: a non-completed outcome no longer skips the guard either.
+		for (const outcome of ["aborted", "error", "max_turns"]) {
+			const other = (await harness.pi.emit("turn_end", { ...turnEnd, outcome }, harness.ctx))[0] as
+				| { continue?: boolean; entries?: unknown[] }
+				| undefined
+			assert.equal(other?.continue, true, `outcome ${outcome} must not skip the guard`)
+			assert.equal(other?.entries?.length, 1)
+		}
+
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice clears when the session advances or is relaunched and nothing closes or keys anything", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		assert.equal(existsSync(noticePath), true)
+
+		// The session advances again: the notice closes as auto-resolved with observed evidence (S4).
+		utimesSync(file, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		await harness.timers.tick()
+		assert.equal(existsSync(noticePath), true, "a closed notice keeps its record")
+		const advanced = JSON.parse(readFileSync(noticePath, "utf8")) as {
+			status?: string
+			reason?: string
+			evidence?: { state?: string; minutes?: number; lastStep?: string }
+		}
+		assert.equal(advanced.status, "auto-resolved")
+		assert.equal(advanced.reason, "advanced")
+		assert.equal(advanced.evidence?.state, "advancing")
+		assert.equal(typeof advanced.evidence?.minutes, "number")
+		assert.equal(advanced.evidence?.lastStep, "edit")
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const afterAdvance = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0]
+		assert.equal(afterAdvance, undefined)
+
+		// It becomes stuck again, then is replaced by a newer session in the same worktree.
+		utimesSync(file, new Date(NOW - 8 * 60_000), new Date(NOW - 8 * 60_000))
+		await harness.timers.tick()
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "pending")
+
+		const relaunched = store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 60_000,
+		})
+		store.writeTask({ id: "t2", parentSessionId: ORCHESTRATOR, sessionPath: relaunched })
+		await harness.timers.tick()
+		const relaunchedRecord = JSON.parse(readFileSync(noticePath, "utf8")) as {
+			status?: string
+			reason?: string
+			evidence?: { state?: string; minutes?: number; lastStep?: string }
+		}
+		assert.equal(relaunchedRecord.status, "auto-resolved")
+		assert.equal(relaunchedRecord.reason, "relaunched")
+		assert.equal(relaunchedRecord.evidence?.state, "relaunched")
+		assert.equal(typeof relaunchedRecord.evidence?.minutes, "number")
+		assert.equal(relaunchedRecord.evidence?.lastStep, "edit")
+		assert.equal(existsSync(join(store.notices, `${NEW_CHILD}.json`)), false)
+
+		const afterRelaunch = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0]
+		assert.equal(afterRelaunch, undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice and progress record for a closed session are pruned when its worktree has a newer live session", async () => {
+	const store = makeStore()
+	try {
+		const oldFile = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "sesión cerrada",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: oldFile })
+		const harness = await activate(store)
+		const oldNotice = join(store.notices, `${CHILD}.json`)
+		const oldProgress = join(store.progress, `${CHILD}.json`)
+		assert.equal(existsSync(oldNotice), true)
+		assert.equal(existsSync(oldProgress), true)
+
+		// A newer live session already exists in that worktree: the old one is a ghost and never unresolved.
+		store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "ada",
+			name: "sesión viva",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 60_000,
+		})
+		await harness.timers.tick()
+
+		assert.equal(existsSync(oldNotice), true, "a ghost notice closes with a record instead of vanishing")
+		const closed = JSON.parse(readFileSync(oldNotice, "utf8")) as { status?: string; reason?: string }
+		assert.equal(closed.status, "auto-resolved")
+		assert.equal(closed.reason, "relaunched")
+		assert.equal(existsSync(oldProgress), false, "ghost progress record must be pruned")
+		assert.equal(existsSync(join(store.notices, `${NEW_CHILD}.json`)), false)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const result = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0]
+		assert.equal(result, undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice carries issue number, branch, last commit, dirty count, last step and last assistant line", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			assistantText: "Listo: corregí el aviso\nrevisé el último commit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			exec: (calls) =>
+				gitExec(calls, {
+					branch: "feature/issue-42-arreglo",
+					commit: "fix: enrich pending idle notice",
+					status: " M extensions/lib/idle-notice.ts\n?? tests/extra.txt\n",
+				}),
+		})
+
+		const record = JSON.parse(readFileSync(join(store.notices, `${CHILD}.json`), "utf8")) as Record<string, unknown>
+		assert.equal(record.issue, 42)
+		assert.equal(record.branch, "feature/issue-42-arreglo")
+		assert.equal(record.lastCommit, "fix: enrich pending idle notice")
+		assert.equal(record.dirty, 2)
+		assert.equal(record.lastStep, "edit")
+		assert.equal(record.lastAssistant, "revisé el último commit")
+		assertNoActions(harness.calls)
+		assert.ok(
+			harness.calls.some((call) => call.command === "git" && call.cwd === ISSUE_WORKTREE),
+			"git evidence must be read from the stuck session's worktree",
+		)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string } }
+			| undefined
+		assert.equal(injected?.message?.customType, NOTICE_MESSAGE_TYPE)
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /polar/)
+		assert.match(content, new RegExp(CHILD))
+		assert.match(content, new RegExp(ISSUE_WORKTREE))
+		assert.match(content, /issue #42/)
+		assert.match(content, /rama feature\/issue-42-arreglo/)
+		assert.match(content, /último commit fix: enrich pending idle notice/)
+		assert.match(content, /dirty 2/)
+		assert.match(content, /último paso edit/)
+		assert.match(content, /revisé el último commit/)
+		assert.match(content, /herdr tab close <tab>/)
+		// Bounded: a few lines, never a long dump.
+		assert.ok(content.split("\n").length <= 10, `notice grew beyond a few lines: ${content.split("\n").length}`)
+		for (const line of content.split("\n")) assert.ok(line.length <= 400, `unbounded notice line: ${line.length}`)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("failed git reads and a missing assistant line degrade to no disponible and still keep the notice", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "bash",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { exec: (calls) => failingExec(calls) })
+
+		const record = JSON.parse(readFileSync(join(store.notices, `${CHILD}.json`), "utf8")) as Record<string, unknown>
+		assert.equal(record.branch, undefined)
+		assert.equal(record.lastCommit, undefined)
+		assert.equal(record.dirty, undefined)
+		assert.equal(record.lastAssistant, undefined)
+		assert.equal(record.issue, 42)
+		assert.equal(record.lastStep, "bash")
+		assertNoActions(harness.calls)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /polar/)
+		assert.match(content, /issue #42/)
+		assert.match(content, /último paso bash/)
+		assert.match(content, /rama no disponible/)
+		assert.match(content, /último commit no disponible/)
+		assert.match(content, /dirty no disponible/)
+		assert.match(content, /último texto de polar: no disponible/)
+		assert.match(content, /herdr tab close <tab>/)
+		assert.ok(content.split("\n").length <= 10)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("the last assistant line is bounded and obvious tokens are redacted in the notice", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			openTool: "edit",
+			assistantText: `Listo con token=supersecreto_123 ${"x".repeat(400)}`,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			exec: (calls) => gitExec(calls, { branch: "main", commit: "c", status: "" }),
+		})
+
+		const record = JSON.parse(readFileSync(join(store.notices, `${CHILD}.json`), "utf8")) as Record<string, unknown>
+		const stored = String(record.lastAssistant ?? "")
+		assert.ok(stored.length <= 120, `lastAssistant must be bounded, got ${stored.length}`)
+		assert.doesNotMatch(stored, /supersecreto_123/)
+		assert.match(stored, /redactado/)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.doesNotMatch(content, /supersecreto_123/)
+		assert.doesNotMatch(content, new RegExp("x{200}"))
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("turn_end never hangs the session when enforcement fails: a no disponible line is reported and the notice stays pending (S3, S9)", async () => {
+	const store = makeStore()
+	try {
+		const brokenSessions = join(store.base, "broken-sessions")
+		writeFileSync(brokenSessions, "no es un directorio")
+		mkdirSync(store.notices, { recursive: true })
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		writeFileSync(
+			noticePath,
+			JSON.stringify({
+				schema: NOTICE_SCHEMA,
+				status: "pending",
+				sessionId: CHILD,
+				persona: "polar",
+				project: "home-dona-Proyectos-alfa",
+				tab: CHILD_CWD,
+				cwd: CHILD_CWD,
+				minutes: 8,
+				phase: "idle",
+				lastStep: "edit",
+				orchestratorSessionId: ORCHESTRATOR,
+				firstSeenAtMs: NOW - 8 * 60_000,
+				updatedAtMs: NOW - 60_000,
+			}),
+		)
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_SESSIONS_DIR: brokenSessions } })
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const result = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(result, undefined, "the turn may close when enforcement fails")
+		assert.match(harness.ui.notices.at(-1)?.message ?? "", /^session-monitor · no disponible: /)
+		assert.match(harness.ui.notices.at(-1)?.message ?? "", /broken-sessions/)
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "pending", "the notice stays pending")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("an unreadable notice JSON degrades to a no disponible line and never breaks the turn (S9)", async () => {
+	const store = makeStore()
+	try {
+		// No session is stuck, so the corrupt notice is not healed by the sync; it stays as evidence of the failure.
+		store.writeSession({ sessionId: CHILD, persona: "polar", cwd: WORKTREE_CWD, worktree: WORKTREE_ROOT, mtimeMs: NOW - 30_000 })
+		const harness = await activate(store)
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		mkdirSync(store.notices, { recursive: true })
+		writeFileSync(noticePath, "{not json")
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const result = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0]
+		assert.equal(result, undefined)
+		assert.match(harness.ui.notices.at(-1)?.message ?? "", new RegExp(`^session-monitor · no disponible: .*${CHILD}\\.json`))
+		assert.equal(readFileSync(noticePath, "utf8"), "{not json")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice closes as auto-resolved with observed evidence when its session disappears (S4)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = join(store.notices, `${CHILD}.json`)
+		assert.equal(JSON.parse(readFileSync(noticePath, "utf8")).status, "pending")
+
+		rmSync(file)
+		await harness.timers.tick()
+		assert.equal(existsSync(noticePath), true, "the closed notice must keep a record")
+		const closed = JSON.parse(readFileSync(noticePath, "utf8")) as {
+			status?: string
+			reason?: string
+			evidence?: { state?: string; minutes?: number; lastStep?: string }
+		}
+		assert.equal(closed.status, "auto-resolved")
+		assert.equal(closed.reason, "disappeared")
+		assert.equal(closed.evidence?.state, "disappeared")
+		assert.ok(Number(closed.evidence?.minutes) >= 8)
+		assert.equal(closed.evidence?.lastStep, "edit")
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}

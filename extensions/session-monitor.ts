@@ -23,7 +23,9 @@
  * progress record — the S8/S13/S14 fields (persona, project, current task, phase, minutes without progress,
  * cwd/worktree), the last observed step and whether the session waits for a decision — into a shared store
  * (`lib/session-progress.ts`). The record is rewritten only when that state changes, so one state change is one
- * report. The monitor running inside the orchestrator session delivers the records addressed to it with
+ * report. A session idle or stuck past the threshold is never silently dropped: it stays in the report as `detenida`
+ * and the report asks the orchestrator whether to interrupt it. The monitor never closes, kills or respawns a
+ * session; it only reports and asks. The monitor running inside the orchestrator session delivers the records addressed to it with
  * `pi.sendMessage`, the one message-injection API `ExtensionAPI` gives an extension
  * (`dist/core/extensions/types.d.ts:1312`); the type is `gs-monitor.progress` and it never forces a turn. Pending
  * prompt announcements (S15) travel the same way, addressed to the same orchestrator.
@@ -31,6 +33,16 @@
  * Who the orchestrator is comes from the package's own stores: the subagent task record of the child session carries
  * `parentSessionId` next to its `sessionPath` (`lib/agents-protocol.ts:158,170`). A session nobody delegated has no
  * orchestrator — the human is — so nothing is delivered for it.
+ *
+ * ## Forced obligation for stuck sessions (wardog)
+ *
+ * Past the threshold a live stuck session keeps one pending notice record under `.gs-monitor/notices` (schema
+ * `gs-monitor.notice/v1`, one per session, cleared only when the session advances, is relaunched or disappears).
+ * Ghost sessions superseded by a newer session in the same worktree/cwd are pruned. While a notice is addressed to
+ * this orchestrator session, `before_agent_start` re-injects the exact required action (`herdr tab close <tab>`,
+ * `gs-tab <persona>` from that worktree, `orchestrator_send_message` with the pending work) at the start of every
+ * turn, and the actionable `turn_end` boundary continues the turn with the same reminder until it is resolved. The
+ * monitor itself never closes, kills, respawns or answers anything.
  *
  * ## The blocking prompt (S15-S20)
  *
@@ -40,11 +52,14 @@
  * the session file already recorded, and the mark appears on this session's status line until `ui_prompt_end`.
  * An orchestrator reply that names an alternative arrives through the inbound cross-session channel
  * (`custom`/`gentle-agents.orchestrator-message`, `extensions/gentle-agents.ts:1102`) and is applied with the
- * available keyboard transport — kitty, herdr, tmux, in that order (`lib/prompt-keys.ts`). A reply naming no offered
+ * available keyboard transport — herdr, kitty, tmux, in that order (`lib/prompt-keys.ts`). A reply naming no offered
  * alternative presses nothing (S16); an alternative touching one of the six high-risk items is never applied and
  * waits for the human (S17); an RDD review-consent prompt is a human decision and is never answered (S18); no
  * transport, an unreadable prompt, an unreadable store or an unwritable record store each degrade to one line with
- * the cause and the monitor keeps running (S19).
+ * the cause and the monitor keeps running (S19). Any other blocking prompt — including the outside-worktree
+ * confirmation and the foreign clone subagent authorization — is reported to the orchestrator as `espera decisión:
+ * sí` and never answered by the monitor on its own; the orchestrator decides, and a key is pressed only when its reply
+ * names an alternative.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
@@ -59,6 +74,17 @@ import {
 	type MonitorContext,
 	type MonitorTimers,
 } from "./lib/monitor.ts"
+import {
+	collectNoticeEvidence,
+	formatNoticeReminder,
+	NOTICE_MESSAGE_TYPE,
+	noticesFor,
+	readNoticeRecords,
+	resolveNoticeRoot,
+	syncNoticeRecords,
+	type IdleNoticeRecord,
+	type NoticeCandidate,
+} from "./lib/idle-notice.ts"
 import { resolvePromptTransport, selectAlternative } from "./lib/prompt-keys.ts"
 import {
 	alternativesText,
@@ -71,6 +97,7 @@ import {
 	orchestratorReplyText,
 	parsePromptAnnouncements,
 	pendingMarkLine,
+	PROMPT_ANNOUNCEMENT_MAX_AGE_MS,
 	PROMPT_MESSAGE_TYPE,
 	promptRecordsFor,
 	resolvePromptWatchRoot,
@@ -85,6 +112,7 @@ import {
 	progressRecordOf,
 	progressStateOf,
 	PROGRESS_MESSAGE_TYPE,
+	pruneProgressRecords,
 	publishProgressRecord,
 	readProgressRecords,
 	recordsFor,
@@ -93,16 +121,44 @@ import {
 } from "./lib/session-progress.ts"
 import {
 	createSessionStateReader,
+	liveSessionIds,
 	readOpenSessionPrompt,
 	SESSION_STATE_INTERVAL_MS,
 	SESSION_STATE_STALL_ENV,
 	SESSION_STATE_STALL_MS,
+	type SessionState,
+	type SessionStateScan,
 } from "./lib/session-state.ts"
 import { resolveSessionsRoot } from "./lib/sessions.ts"
 import { readSubagentTasks, resolveSubagentTasksRoot } from "./lib/subagent-tasks.ts"
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
+
+/** The persona whose session orchestrates the team: the reports of the other personas of its project go to it. */
+export const ORCHESTRATOR_PERSONA = "orquestador"
+
+/**
+ * The recipient of a session that no subagent delegation names: the orchestrating persona session of the same
+ * project folder, the most recently active one when several exist. Sessions opened from a terminal tab are never
+ * subagent children, so this is their route to the orchestrator; the orchestrator's own session reports to nobody.
+ */
+/**
+ * The recipient of a session that no subagent delegation names: the most recently active session carrying the
+ * orchestrating persona. Sessions opened from a terminal tab (gs-tab) are never subagent children, so this is their
+ * route to the orchestrator, whichever checkout they run in; the orchestrator's own session reports to nobody.
+ */
+export function orchestratorOf(sessions: SessionState[], session: SessionState): string | undefined {
+	if (session.persona === ORCHESTRATOR_PERSONA) return undefined
+	let chosen: SessionState | undefined
+	for (const candidate of sessions) {
+		if (candidate.persona !== ORCHESTRATOR_PERSONA) continue
+		if (candidate.sessionId === session.sessionId) continue
+		// Session ids order by creation time: the newest orchestrator session is the one the human opened last.
+		if (chosen === undefined || candidate.sessionId > chosen.sessionId) chosen = candidate
+	}
+	return chosen?.sessionId
+}
 
 export interface SessionMonitorDeps {
 	env?: MonitorEnv
@@ -149,6 +205,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
 	const promptRoot = resolvePromptWatchRoot({ env, sessionsRoot })
 	const progressRoot = resolveProgressRoot({ env, sessionsRoot })
+	const noticeRoot = resolveNoticeRoot({ env, sessionsRoot })
 	const tasksRoot = resolveSubagentTasksRoot({ env, homeDir: env.HOME })
 	// One reader per activation: a session file is parsed again only when it changed.
 	const reader = createSessionStateReader()
@@ -183,15 +240,37 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
 
+			// Every open blocking prompt, announced by its own session, makes that session wait for a decision.
+			const openPrompts = new Set<string>()
+			try {
+				for (const announcement of parsePromptAnnouncements(promptRoot).announcements) {
+					if (nowMs - announcement.announcedAtMs < PROMPT_ANNOUNCEMENT_MAX_AGE_MS) openPrompts.add(announcement.sessionId)
+				}
+			} catch {
+				// An unreadable prompt store degrades through the delivery path; it never stops the progress report.
+			}
+
+			const liveIds = liveSessionIds(scan.sessions)
+			try {
+				pruneProgressRecords(progressRoot, liveIds)
+			} catch (error) {
+				lines.push(degradedLine(COMMAND, errorCause(error)))
+			}
 			try {
 				for (const session of scan.sessions) {
+					// A closed/relaunched session in a worktree that already has a newer live session is a ghost.
+					if (!liveIds.has(session.sessionId)) continue
 					const delegation = delegationOf(session, delegations)
-					if (delegation === undefined) continue
-					publishProgressRecord(progressRoot, progressRecordOf(progressStateOf(session, delegation), delegation, nowMs))
+					const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
+					if (orchestratorSessionId === undefined) continue
+					const recipient: Delegation = delegation === undefined ? { orchestratorSessionId } : { ...delegation, orchestratorSessionId }
+					const state = progressStateOf(session, recipient, { openPrompt: openPrompts.has(session.sessionId) })
+					publishProgressRecord(progressRoot, progressRecordOf(state, recipient, nowMs))
 				}
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
+			await syncNotices(scan, delegations, nowMs, lines)
 
 			for (const failure of scan.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
 
@@ -208,6 +287,60 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			return pending === undefined ? lines : [pendingMarkLine(pending, COMMAND), ...lines]
 		},
 	})
+
+	/** Keeps one pending notice per live stuck session and clears every resolved, replaced or ghost record. */
+	async function syncNotices(
+		scan: SessionStateScan,
+		delegations: Map<string, Delegation>,
+		nowMs: number,
+		lines: string[],
+	): Promise<void> {
+		const candidates: NoticeCandidate[] = []
+		for (const session of scan.sessions) {
+			if (session.phase !== "idle" && session.phase !== "stalled") continue
+			const delegation = delegationOf(session, delegations)
+			const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
+			if (orchestratorSessionId === undefined) continue
+			candidates.push({ session, orchestratorSessionId })
+		}
+		try {
+			const synced = await syncNoticeRecords(noticeRoot, candidates, scan.sessions, nowMs, (session) =>
+				collectNoticeEvidence(session, exec),
+			)
+			for (const failure of synced.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
+		} catch (error) {
+			lines.push(degradedLine(COMMAND, errorCause(error)))
+		}
+	}
+
+	/**
+	 * Reconciles the notice store with the current session store before re-injecting, so a notice that resolved on
+	 * the session side is not repeated one extra turn. A scan failure is thrown so the caller reports the single
+	 * "no disponible" line and lets the turn close (S3); a sync failure is returned as a degradation line.
+	 */
+	async function refreshNoticesForTurn(): Promise<string[]> {
+		const lines: string[] = []
+		const nowMs = now()
+		const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
+		let delegations: Map<string, Delegation>
+		try {
+			delegations = delegationIndex(readSubagentTasks(tasksRoot))
+		} catch (error) {
+			delegations = new Map()
+			if (!isMissing(error)) lines.push(degradedLine(COMMAND, errorCause(error)))
+		}
+		await syncNotices(scan, delegations, nowMs, lines)
+		return lines
+	}
+
+	/** The pending notices addressed to this session, with the degradation lines of unreadable records. */
+	function pendingNoticesFor(own: string): { notices: IdleNoticeRecord[]; failures: string[] } {
+		const scan = readNoticeRecords(noticeRoot)
+		return {
+			notices: noticesFor(scan, own),
+			failures: scan.failures.map((failure) => `${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`),
+		}
+	}
 
 	/**
 	 * Delivers into *this* session the reports and prompt announcements addressed to it, once per state change.
@@ -301,6 +434,23 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	// One code path per monitor: `/session-monitor` and `/gs-monitor` drive this same pair.
 	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
 
+	/**
+	 * The recipient of a prompt announcement: the delegated orchestrator, or the orchestrating session of this
+	 * session's project when no subagent delegation names one (a session opened from a tab).
+	 */
+	function orchestratorFor(ctx: SessionContext, ownId: string | undefined): string | undefined {
+		const delegation = delegationOfSession(ctx)
+		if (delegation !== undefined) return delegation.orchestratorSessionId
+		if (ownId === undefined) return undefined
+		try {
+			const scan = reader.scan(sessionsRoot, { nowMs: now(), thresholdMs })
+			const self = scan.sessions.find((session) => session.sessionId === ownId)
+			return self === undefined ? undefined : orchestratorOf(scan.sessions, self)
+		} catch {
+			return undefined
+		}
+	}
+
 	pi.on("ui_prompt_start", async (event: PromptEvent, ctx: SessionContext) => {
 		try {
 			// The prompt watch is part of the activation: `/session-monitor off` announces nothing and presses nothing.
@@ -311,7 +461,6 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const open = readOpenSessionPrompt(ctx.sessionManager?.getSessionFile?.())
 			// S19: an unreadable session file costs the alternatives, never the announcement, the mark or the session.
 			if (open.cause !== undefined) notify(ctx, degradedLine(COMMAND, open.cause), "warning")
-			const delegation = delegationOfSession(ctx)
 			const announcement = announcementOf({
 				sessionId: sessionId ?? open.prompt?.sessionId ?? "sesión sin id",
 				persona: open.prompt?.persona,
@@ -319,7 +468,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				title: typeof event.title === "string" ? event.title : "",
 				openTool: open.prompt?.openTool,
 				openAsk: open.prompt?.openAsk,
-				orchestratorSessionId: delegation?.orchestratorSessionId,
+				orchestratorSessionId: orchestratorFor(ctx, sessionId),
 				nowMs: now(),
 			})
 			pending = announcement
@@ -349,6 +498,68 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
 		}
 	})
+
+	// Wardog: at the start of every orchestrator turn, re-inject every pending notice as an obligation. Deterministic
+	// and idempotent: the same stored notices produce the same reminder, and no notice means no injection.
+	pi.on("before_agent_start", async (_event: unknown, ctx: SessionContext) => {
+		try {
+			if (!monitor.isActive()) return undefined
+			const own = ownSessionId(ctx)
+			if (own === undefined) return undefined
+			for (const line of await refreshNoticesForTurn()) notify(ctx, line, "warning")
+			const pendingRead = pendingNoticesFor(own)
+			for (const line of pendingRead.failures) notify(ctx, line, "warning")
+			const notices = pendingRead.notices
+			if (notices.length === 0) return undefined
+			return {
+				message: {
+					customType: NOTICE_MESSAGE_TYPE,
+					content: formatNoticeReminder(notices, COMMAND),
+					display: true,
+					details: { gsMonitor: { pendingNotices: notices.map((notice) => notice.sessionId), orchestratorSessionId: own } },
+				},
+			}
+		} catch (error) {
+			notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+			return undefined
+		}
+	})
+
+	// Turn-end guard (S2): while any pending notice is addressed to this orchestrator, Pi's `turn_end` boundary
+	// continues the run with exactly one re-injection. It is unconditional: the guard never skips on outcome,
+	// tool results or its own failure; a failure is reported as a "no disponible" line and lets the turn close (S3).
+	pi.on(
+		"turn_end",
+		async (
+			event:
+				| { outcome?: string; toolResults?: unknown[]; entries?: unknown[] }
+				| undefined,
+			ctx: SessionContext,
+		) => {
+			try {
+				if (!monitor.isActive()) return undefined
+				const own = ownSessionId(ctx)
+				if (own === undefined) return undefined
+				for (const line of await refreshNoticesForTurn()) notify(ctx, line, "warning")
+				const pendingRead = pendingNoticesFor(own)
+				for (const line of pendingRead.failures) notify(ctx, line, "warning")
+				const notices = pendingRead.notices
+				if (notices.length === 0) return undefined
+				const entries = Array.isArray(event?.entries) ? [...event.entries] : []
+				entries.push({
+					type: "custom_message",
+					customType: NOTICE_MESSAGE_TYPE,
+					content: formatNoticeReminder(notices, COMMAND),
+					display: true,
+					details: { gsMonitor: { pendingNotices: notices.map((notice) => notice.sessionId), orchestratorSessionId: own } },
+				})
+				return { entries, continue: true }
+			} catch (error) {
+				notify(ctx, degradedLine(COMMAND, errorCause(error)), "warning")
+				return undefined
+			}
+		},
+	)
 
 	pi.on("message_start", async (event: { message?: unknown }, ctx: SessionContext) => {
 		try {
@@ -412,7 +623,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Entrega al orquestador el reporte de avance de cada sesión delegada (tarea, último paso y si espera una decisión, una vez por cambio de estado) y aplica por teclado (kitty, herdr, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
+			"Entrega al orquestador el reporte de avance de cada sesión (tarea, último paso y si espera una decisión, una vez por cambio de estado), mantiene un aviso PENDIENTE por cada sesión detenida pasada el umbral —con persona, sesión, worktree, tab, minutos, último paso, número de issue del worktree, rama, último commit, cantidad de cambios sin commitear y la última línea del asistente, acotado y con no disponible si una lectura falla— y lo re-inyecta al orquestador en cada turno (y al intentar cerrar el turno) con la acción obligatoria —herdr tab close <tab>, gs-tab <persona> desde su worktree, orchestrator_send_message con el trabajo pendiente— hasta que la sesión avanza o se relanza, y aplica por teclado (herdr, kitty, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
