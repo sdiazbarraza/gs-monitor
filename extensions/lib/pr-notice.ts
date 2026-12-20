@@ -538,6 +538,43 @@ export function deliverPrNoticeRecords(
 	}
 	return { delivered, deadLettered }
 }
+
+/** The exact required action repeated to the orchestrator while an actionable PR notice is pending (S22). */
+export function formatPrNoticeReminder(notices: readonly PendingPrNoticeRecord[], command = "pr-monitor"): string {
+	return notices
+		.slice()
+		.sort((left, right) => left.pr - right.pr)
+		.map((notice) => {
+			const review = notice.reviewRequested ? "sí" : "no"
+			const rdd = notice.rddConsentPending ? "sí" : "no"
+			const conflict = notice.conflict ? "sí" : "no"
+			const actionText =
+				notice.category === "act"
+					? `acción obligatoria: actuar sobre ${notice.reason.replace(/^paso 1 · /, "").replace(/: actuar$/, "")} del PR #${notice.pr}; registrá la decisión con resolvePrDecision({ pr: ${notice.pr}, action: "...", reason: "...", nextStep: "...", evidence: "..." })`
+					: notice.category === "split"
+						? `acción obligatoria: dividir el PR #${notice.pr} en PRs encadenados; registrá la decisión con resolvePrDecision({ pr: ${notice.pr}, action: "dividir en PRs encadenados", reason: "...", nextStep: "...", evidence: "..." })`
+						: `acción obligatoria: escalar al humano la revisión del PR #${notice.pr} con la pregunta y las alternativas tal como llegaron; registrá la decisión con resolvePrDecision({ pr: ${notice.pr}, type: "escalate", action: "escalate", reason: "...", nextStep: "...", evidence: "...", question: "...", alternatives: ["..."] })`
+			const body = [
+				`${command} · aviso PENDIENTE del PR #${notice.pr} en ${notice.repo} · ${notice.title}`,
+				`rama ${notice.branch} · head ${notice.head} · checks: ${notice.checks} · líneas cambiadas: ${notice.changedLines} · revisión pedida: ${review} · consentimiento RDD: ${rdd} · conflicto: ${conflict}`,
+				`rúbrica: ${notice.reason}`,
+				actionText,
+			].join("\n")
+			return body
+		})
+		.join("\n\n")
+}
+
+/** One visible line that escalates a dead-lettered PR notice to the human with its observed evidence (S19). */
+export function formatPrDeadLetterEscalation(record: DeadLetteredPrNoticeRecord, command = "pr-monitor"): string {
+	const evidence = record.evidence
+	return [
+		`${command} · aviso de PR en dead-letter: PR #${record.pr} · ${record.title} · ${record.repo}`,
+		`escalado al humano tras ${evidence.attempts} intentos sin ack`,
+		`evidencia: rama ${evidence.branch} · head ${evidence.head} · checks ${evidence.checks} · líneas cambiadas ${evidence.changedLines} · revisión pedida ${evidence.reviewRequested ? "sí" : "no"} · conflicto ${evidence.conflict ? "sí" : "no"} · rúbrica ${evidence.reason}`,
+	].join(" · ")
+}
+
 interface StoredPrRead {
 	all: StoredPrRecord[]
 	failures: PrNoticeFailure[]
