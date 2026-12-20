@@ -38,7 +38,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - T3 · S14 y S19 · gentle-ai-worker · `be447ef` · 626 líneas cambiadas; spot check 95/95 en verde; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · regla de subdivisión para sesiones con subagentes en idle, tope de reintentos (`GS_MONITOR_NOTICE_MAX_RETRIES`, 3 por defecto) y cierre `dead-letter` que escala al humano.
 - T4 · S15-S18 y S20 · gentle-ai-worker · `pendiente` · lease con heartbeat, escritor único con revisión, escritura atómica, log append-only con compactación y caché TTL del evidence git · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
 - T5 · S21-S24 · gentle-ai-worker · `pendiente` · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh` · edición en `extensions/pr-monitor.ts`, `extensions/lib/prs.ts`, `extensions/lib/pr-notice.ts` (nuevo), `tests/` y `README.md`.
-- T6 · S25 · gentle-ai-worker · `pendiente` · corrección acotada de T4: leer y migrar los avisos `.json` legacy al log `.jsonl` · edición en `extensions/lib/idle-notice.ts`, `tests/session-monitor-progress.test.ts` y `README.md`.
+- T6 · S25 · gentle-ai-worker · `f7894cc` · 185 líneas; spot check 44/44; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · migra los avisos `.json` legacy al log `.jsonl` conservando estado, relojes y contadores.
 
 ## Log
 
@@ -63,3 +63,4 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - L19 (decisión del humano): S21-S24 extienden la obligación y los patrones a `pr-monitor` en T5; se implementa después de T4 porque comparte `README.md` y `tests/`.
 - L20 (verbatim): «si corrigela».
 - L21 (decisión del humano): la review de T4 (`review-65775ad05f763c49`) cerró en `escalated`; el humano ordena corregir la migración del `.json` legacy como T6, en un commit nuevo que será candidato propio.
+- L22 (evidencia de T6): `f7894cc` entregado tras RED de 2 fallos y GREEN 44/44, con spot check 44/44; assess sin review por `under_budget`. Los dos hallazgos corroborados de la review de T4 (R3-001 y R4-legacy-json-store-abandoned) quedan cubiertos por S25.
