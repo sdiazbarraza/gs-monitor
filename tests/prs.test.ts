@@ -188,11 +188,25 @@ test("runs git for the repository and gh for the open pull requests", async () =
 
 	assert.deepEqual(calls.map((call) => [call.command, call.args]), [
 		["git", ["rev-parse", "--show-toplevel"]],
-		["gh", ["pr", "list", "--json", "number,title,statusCheckRollup"]],
+		[
+			"gh",
+			[
+				"pr",
+				"list",
+				"--json",
+				"number,title,headRefName,headRefOid,statusCheckRollup,additions,deletions,labels,reviewDecision,reviews,comments,reviewRequests,mergeable,mergeStateStatus",
+			],
+		],
 	])
 	assert.equal(calls[0]?.cwd, REPO)
 	assert.equal(calls[1]?.cwd, REPO)
-	assert.deepEqual(lines, ["pr-monitor · 1 pull request abierto", "#1 · One · checks: ok"])
+	assert.deepEqual(lines, [
+		"pr-monitor · 1 pull request abierto",
+		"#1 · One · checks: ok · rama: no disponible · head: no disponible · líneas cambiadas: 0 · revisión pedida: no · " +
+			"sin aprobación · no mergeable: falta label status:approved · " +
+			"ANOMALÍA BLOQUEANTE: falta label session:<name> (válidas: session:dona, session:yoly, session:polar, session:sombra, session:chongo) · " +
+			"aviso PENDIENTE: anomalía de sesión",
+	])
 })
 
 test("a directory that is not a Git repository degrades to one line with the cause", async () => {

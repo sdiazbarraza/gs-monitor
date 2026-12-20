@@ -20,7 +20,8 @@ import { degradedLine, errorCause, firstLine } from "./monitor.ts"
 
 /** Default refresh interval of the pull-request monitor. */
 export const PR_INTERVAL_MS = 60_000
-export const PR_JSON_FIELDS = "number,title,statusCheckRollup"
+export const PR_JSON_FIELDS =
+	"number,title,headRefName,headRefOid,statusCheckRollup,additions,deletions,labels,reviewDecision,reviews,comments,reviewRequests,mergeable,mergeStateStatus"
 export const GIT_TIMEOUT_MS = 5_000
 export const GH_TIMEOUT_MS = 20_000
 /** TTL of the in-memory gh state cache (S24). */
@@ -311,19 +312,64 @@ function tokenOf(record: Record<string, unknown>, index: number): string {
 	return [state ?? "", String(index)].filter((part) => part.length > 0).join("-")
 }
 
-/** The status line (count) plus one line per pull request (number, title, check state). */
+/** The status line (count) plus one line per pull request (number, title, checks, approval, merge policy, session). */
 export function formatPullRequestLines(pullRequests: PullRequestSummary[], command = "pr-monitor"): string[] {
 	const header =
 		pullRequests.length === 0
 			? `${command} · sin pull requests abiertos`
 			: `${command} · ${pullRequests.length} ${pullRequests.length === 1 ? "pull request abierto" : "pull requests abiertos"}`
-	return [
-		header,
-		...pullRequests.map(
-			(pullRequest) =>
-				`#${pullRequest.number} · ${pullRequest.title || "(sin título)"} · checks: ${pullRequest.checks}`,
-		),
+	return [header, ...pullRequests.map((pullRequest) => formatPullRequestLine(pullRequest))]
+}
+
+/** One pull request line, with the observation fields, merge policy and responsible session. */
+export function formatPullRequestLine(pullRequest: PullRequestSummary): string {
+	// Backwards-compatible minimal rendering when callers pass only the original three fields.
+	const raw = pullRequest as Partial<PullRequestSummary>
+	const legacy = raw.labels === undefined && raw.actionReasons === undefined && raw.branch === undefined
+	if (legacy) {
+		return `#${pullRequest.number} · ${pullRequest.title || "(sin título)"} · checks: ${pullRequest.checks}`
+	}
+	const reasons = Array.isArray(pullRequest.actionReasons) ? pullRequest.actionReasons : []
+	const parts = [
+		`#${pullRequest.number}`,
+		pullRequest.title || "(sin título)",
+		`checks: ${pullRequest.checks}`,
+		`rama: ${pullRequest.branch || "no disponible"}`,
+		`head: ${pullRequest.head || "no disponible"}`,
+		`líneas cambiadas: ${pullRequest.changedLines ?? 0}`,
+		`revisión pedida: ${pullRequest.reviewRequested === true ? "sí" : "no"}`,
+		approvalText(pullRequest),
+		pullRequest.mergeable
+			? "mergeable: sí"
+			: `no mergeable: falta label ${pullRequest.missingLabel ?? APPROVED_LABEL}`,
+		pullRequest.responsibleSession === undefined
+			? (pullRequest.sessionAnomaly ?? SESSION_LABEL_ANOMALY)
+			: `sesión responsable: session:${pullRequest.responsibleSession}`,
 	]
+	if (reasons.length > 0) {
+		parts.push(`aviso PENDIENTE: ${reasons.map(reasonLabel).join(", ")}`)
+	}
+	return parts.join(" · ")
+}
+
+/** The human wording of one actionable reason, shared by the report and the pending reminder. */
+export function reasonLabel(reason: PrActionReason): string {
+	switch (reason) {
+		case "approved":
+			return "aprobado"
+		case "commented":
+			return "comentarios nuevos"
+		case "red-ci":
+			return "CI en rojo"
+		case "missing-session":
+			return "anomalía de sesión"
+	}
+}
+
+function approvalText(pullRequest: PullRequestSummary): string {
+	if (pullRequest.approvedByReview) return "revisión aprobada"
+	if (pullRequest.approvedByLabel) return `label ${APPROVED_LABEL}`
+	return "sin aprobación"
 }
 
 export interface LoadPullRequestsOptions {
@@ -332,18 +378,56 @@ export interface LoadPullRequestsOptions {
 	command?: string
 	gitTimeoutMs?: number
 	ghTimeoutMs?: number
+	/** In-memory TTL cache of the gh state; when omitted every call reads git and gh (S24). */
+	cache?: GhStateCache
+	nowMs?: number
 }
-/** Resolves the repository of `cwd` and lists its open pull requests. Returns lines; never throws. */
-export async function loadPullRequests(options: LoadPullRequestsOptions): Promise<string[]> {
+
+/** In-memory, bounded-TTL cache of the parsed gh state per directory, never written to disk (S24). */
+export interface GhStateCache {
+	get(key: string, nowMs: number): PullRequestReport | undefined
+	set(key: string, nowMs: number, report: PullRequestReport): void
+}
+
+/** Creates a gh state cache that lives only in process memory and expires entries after `ttlMs`. */
+export function createGhStateCache(ttlMs: number): GhStateCache {
+	const entries = new Map<string, { atMs: number; report: PullRequestReport }>()
+	return {
+		get(key, nowMs) {
+			const entry = entries.get(key)
+			if (entry === undefined || nowMs - entry.atMs >= ttlMs) return undefined
+			return entry.report
+		},
+		set(key, nowMs, report) {
+			entries.set(key, { atMs: nowMs, report })
+		},
+	}
+}
+
+export interface PullRequestReport {
+	lines: string[]
+	pullRequests: PullRequestSummary[]
+	repoRoot?: string
+	/** True when the read degraded to one no disponible line: callers keep existing notices untouched. */
+	degraded: boolean
+}
+
+/** Resolves the repository of `cwd`, lists its open pull requests and returns the lines plus the structured view. */
+export async function loadPullRequestReport(options: LoadPullRequestsOptions): Promise<PullRequestReport> {
 	const command = options.command ?? "pr-monitor"
 	const exec = options.exec
+	const nowMs = options.nowMs ?? Date.now()
+	const cacheKey = options.cwd
+	const cached = options.cache?.get(cacheKey, nowMs)
+	if (cached !== undefined) return cached
+	const degraded = (lines: string[]): PullRequestReport => ({ lines, pullRequests: [], degraded: true })
 
 	const git = await run(exec, "git", ["rev-parse", "--show-toplevel"], options.cwd, options.gitTimeoutMs ?? GIT_TIMEOUT_MS)
-	if (git.error?.code === "ENOENT") return [degradedLine(command, "git no está instalado")]
+	if (git.error?.code === "ENOENT") return degraded([degradedLine(command, "git no está instalado")])
 	const repoRoot = git.status === 0 ? git.stdout.trim() : ""
 	if (repoRoot.length === 0) {
 		const cause = firstLine(git.stderr) || firstLine(git.error?.message ?? "") || `git exit ${git.status ?? "sin código"}`
-		return [degradedLine(command, `${options.cwd} no es un repositorio Git (${cause})`)]
+		return degraded([degradedLine(command, `${options.cwd} no es un repositorio Git (${cause})`)])
 	}
 
 	const list = await run(
@@ -353,19 +437,33 @@ export async function loadPullRequests(options: LoadPullRequestsOptions): Promis
 		repoRoot,
 		options.ghTimeoutMs ?? GH_TIMEOUT_MS,
 	)
-	if (list.error?.code === "ENOENT") return [degradedLine(command, "gh no está instalado")]
+	if (list.error?.code === "ENOENT") return degraded([degradedLine(command, "gh no está instalado")])
 	if (list.error?.timedOut === true) {
-		return [degradedLine(command, `gh pr list no respondió en ${options.ghTimeoutMs ?? GH_TIMEOUT_MS} ms`)]
+		return degraded([degradedLine(command, `gh pr list no respondió en ${options.ghTimeoutMs ?? GH_TIMEOUT_MS} ms`)])
 	}
 	if (list.status !== 0) {
 		const cause = firstLine(list.stderr) || firstLine(list.error?.message ?? "") || `gh exit ${list.status ?? "sin código"}`
-		return [degradedLine(command, `gh pr list falló: ${cause}`)]
+		return degraded([degradedLine(command, `gh pr list falló: ${cause}`)])
 	}
 
 	const parsed = parsePullRequests(list.stdout)
-	if ("error" in parsed) return [degradedLine(command, `gh pr list devolvió una respuesta inesperada: ${parsed.error}`)]
+	if ("error" in parsed) {
+		return degraded([degradedLine(command, `gh pr list devolvió una respuesta inesperada: ${parsed.error}`)])
+	}
 
-	return formatPullRequestLines(parsed.pullRequests, command)
+	const report: PullRequestReport = {
+		lines: formatPullRequestLines(parsed.pullRequests, command),
+		pullRequests: parsed.pullRequests,
+		repoRoot,
+		degraded: false,
+	}
+	options.cache?.set(cacheKey, nowMs, report)
+	return report
+}
+
+/** Resolves the repository of `cwd` and lists its open pull requests. Returns lines; never throws. */
+export async function loadPullRequests(options: LoadPullRequestsOptions): Promise<string[]> {
+	return (await loadPullRequestReport(options)).lines
 }
 
 /** One command, with every failure mode folded into a result the caller can report. */
