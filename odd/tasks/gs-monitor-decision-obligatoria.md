@@ -25,6 +25,10 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - S18: Los avisos y sus cierres son un log append-only por sesión con compactación acotada; no se relee ni parsea un archivo por aviso en cada turno.
 - S19: Entrega al-menos-una-vez con ack, tope de reintentos y dead-letter: un aviso que no se puede atender deja de bloquear el turno y escala al humano con la evidencia, cortando el bucle de `turn_end`.
 - S20: Caché con TTL del evidence git (rev-parse, log, status) por sesión y worktree, para no lanzar tres subprocesos por sesión en cada límite de turno; el TTL se documenta y degrada a «no disponible» con causa.
+- S21: `pr-monitor` deja de ser solo un anuncio de cambios de la lista: cada PR abierto vigilado tiene registro propio (`pr`, rama, `head`, estado de checks, líneas cambiadas, revisión pedida) con observación renovable y cierre registrado que guarda la evidencia observada.
+- S22: La obligación de S2 se extiende a PRs: mientras un PR del registro esté en estado accionable, el orquestador no cierra turno sin una decisión registrada con `resolvePrDecision` (acción, motivo, siguiente paso y evidencia) o una decisión de tipo `escalate`.
+- S23: Rúbrica de PR en orden de prioridad: (1) checks rojos o conflicto, actuar; (2) PR de más de 400 líneas, dividir en PRs encadenados; (3) revisión pedida o consentimiento de review RDD pendiente, escalar al humano; (4) checks todavía corriendo, esperar sin bucle con la observación renovada; (5) nada que hacer, cerrar el registro con la evidencia observada.
+- S24: El estado de `gh` va con caché TTL en memoria y la evidencia de la acción queda en el registro del PR; cualquier fallo de `gh` degrada a «no disponible» con causa y nunca rompe la sesión.
 
 ## Tasks
 
@@ -32,6 +36,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - T2 · S5-S7, S11-S12 · gentle-ai-worker · `c28c28d` · herramienta `resolveNotice` con validación, `escalate`, README con rúbrica y salida · spot check 75/75 en verde; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · edición en `extensions/lib/decision.ts` (nuevo), `extensions/session-monitor.ts`, `extensions/lib/idle-notice.ts`, `tests/` y `README.md` (no hizo falta `package.json`).
 - T3 · S14 y S19 · gentle-ai-worker · `be447ef` · 626 líneas cambiadas; spot check 95/95 en verde; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · regla de subdivisión para sesiones con subagentes en idle, tope de reintentos (`GS_MONITOR_NOTICE_MAX_RETRIES`, 3 por defecto) y cierre `dead-letter` que escala al humano.
 - T4 · S15-S18 y S20 · gentle-ai-worker · `pendiente` · lease con heartbeat, escritor único con revisión, escritura atómica, log append-only con compactación y caché TTL del evidence git · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
+- T5 · S21-S24 · gentle-ai-worker · `pendiente` · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh` · edición en `extensions/pr-monitor.ts`, `extensions/lib/prs.ts`, `extensions/lib/pr-notice.ts` (nuevo), `tests/` y `README.md`.
 
 ## Log
 
@@ -52,3 +57,5 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - L15 (verbatim): «quiero dejar en claro, que si una sesion esta desarrollando una issue, y tiene subagentes trabajando y estan en estado iddle, lo ideal es que esa tarea se subdivida, para evitar que la sesion vuelva a ese estado. Puedes aplicar esa regla en gs-monitor como mejora y ademas de incluir los patrones que tu me recomiendas?».
 - L16 (decisión del orquestador): S14 convierte la subdivisión en la acción obligatoria de S2 cuando la sesión tiene la issue en curso y sus subagentes en idle; S15-S20 aplican en T4 los patrones recomendados (lease, escritor único con revisión, escritura atómica, log con compactación y caché TTL), que también cierran los consultivos R3-1, R3-3, R3-4, R3-6, R4-atomic, R4-gitlat, R4-grow, R4-loopcap y R4-race.
 - L17 (evidencia de T3): `be447ef` entregado con RED 2 fallos y GREEN 34/34, spot check de 95/95; assess sin review por `under_budget`. La escalada de `dead-letter` usa `ctx.ui.notify` visible a propósito, distinto de los recordatorios ocultos de S13.
+- L18 (verbatim): «y como esto aplica para el monitoreo de PR's?» y «Si!».
+- L19 (decisión del humano): S21-S24 extienden la obligación y los patrones a `pr-monitor` en T5; se implementa después de T4 porque comparte `README.md` y `tests/`.
