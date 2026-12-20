@@ -40,7 +40,7 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - T4 · S15-S18 y S20 · gentle-ai-worker · `pendiente` · lease con heartbeat, escritor único con revisión, escritura atómica, log append-only con compactación y caché TTL del evidence git · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
 - T5 · S21-S24 · gentle-ai-worker · 7 slices atómicos de ≤400 líneas: `74045dc` (334), `8c3310f` (335), `28a0888` (360), `ef6da1d` (375), `2652bf0` (386), `96a7f6c` (395), `9d1fc2d` (399) · árbol final idéntico a `t5-single` (`cdb8504`); spot check previo 50/50 · vigilancia obligatoria de PRs con registro propio, `resolvePrDecision`, rúbrica de PR y caché TTL de `gh`.
 - T6 · S25 · gentle-ai-worker · `f7894cc` · 185 líneas; spot check 44/44; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · migra los avisos `.json` legacy al log `.jsonl` conservando estado, relojes y contadores.
-- T7 · S26 · gentle-ai-worker · `pendiente` · corrección del hallazgo R4-writer-lease-blocks-ack: el ack espera y reintenta el lease acotado · edición en `extensions/lib/idle-notice.ts`, `extensions/lib/decision.ts`, `extensions/lib/pr-notice.ts`, `extensions/session-monitor.ts`, `tests/` y `README.md`.
+- T7 · S26 · gentle-ai-worker · `83923b9` · 320 líneas; spot check 56/56; `reviewDue` falso (`under_budget`, `nativeRisk` medium) · ack con reintento acotado del lease (3 intentos, 50 ms) y error claro de contención.
 
 ## Log
 
@@ -70,3 +70,4 @@ Alcance: la obligación, su registro y la evidencia de la acción. La calidad de
 - L24 (decisión del orquestador): el commit único `cdb8504` (2578 líneas) se partió en 7 slices de ≤400 líneas con el árbol final idéntico; la rama `t5-single` conserva el original. Cada slice es candidato propio para assess y review.
 - L25 (verbatim): «ok hazlo, implementalo».
 - L26 (decisión del humano): opción A aceptada; el hallazgo R4-writer-lease-blocks-ack se corrige como T7 en un commit acotado con contrato propio (S26).
+- L27 (evidencia de T7): `83923b9` entregado con RED de 4 fallos y GREEN 56/56, spot check 56/56; assess sin review por `under_budget`. Con T6 y T7 quedan cubiertos todos los hallazgos de la review de T4 (`review-65775ad05f763c49`), que queda en `escalated` como evidencia histórica.
