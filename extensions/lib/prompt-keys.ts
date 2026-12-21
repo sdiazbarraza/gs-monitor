@@ -3,10 +3,11 @@
  * alternative, press Enter.
  *
  * The transports and their precedence are the ones `prompt-autoanswer.ts` already uses, and the kitty prefix comes
- * from `kitty.ts`: kitty (`kitten @`) first — but only after `kitten @ ls` answers, so a kitty without remote control
- * falls through instead of swallowing the keys — then herdr when `HERDR_PANE_ID` is set, then tmux when `TMUX_PANE` is
- * set. Every command is bounded by `PROMPT_TIMEOUT_MS`, and every failure is returned as a cause: nothing here
- * throws into the session (S19).
+ * from `kitty.ts`: herdr first when `HERDR_PANE_ID` is set (its pane identity is explicit, while kitty env is often
+ * inherited from the outer terminal a herdr pane lives in), then kitty (`kitten @`) — but only after `kitten @ ls`
+ * answers, so a kitty without remote control falls through instead of swallowing the keys — then tmux when
+ * `TMUX_PANE` is set. Every command is bounded by `PROMPT_TIMEOUT_MS`, and every failure is returned as a cause:
+ * nothing here throws into the session (S19).
  *
  * Selecting is deliberately narrow. The screen is read before every key, the target is pressed only when a line
  * starts with the prompt's selection arrow and carries the label, and `Down` is pressed at most `MAX_DOWNS` times. If
@@ -56,7 +57,7 @@ export const PROMPT_TIMEOUT_MS = KITTY_TIMEOUT_MS
 const SELECTED_PREFIX = "→"
 
 /**
- * The first transport that answers, in the order kitty, herdr, tmux. Without any of them the resolution carries the
+ * The first transport that answers, in the order herdr, kitty, tmux. Without any of them the resolution carries the
  * cause of each missing one, so the caller can report one "no disponible" line (S19).
  */
 export async function resolvePromptTransport(options: {
@@ -66,25 +67,25 @@ export async function resolvePromptTransport(options: {
 	timeoutMs?: number
 }): Promise<PromptTransportResolution> {
 	const timeoutMs = options.timeoutMs ?? PROMPT_TIMEOUT_MS
-	const kitty = kittyTransport(options.env)
-	let cause = "sin KITTY_LISTEN_ON ni KITTY_WINDOW_ID"
-	if (kitty !== undefined) {
-		const probe = await runCommand(options, kitty.command, kitty.probe ?? [], timeoutMs)
-		if (probe.ok && probe.stdout.trim().length > 0) return { transport: kitty, cause }
-		cause = `kitty no responde (${probe.cause ?? "sin salida"})`
-	}
-
 	const herdrPane = options.env.HERDR_PANE_ID?.trim()
 	if (herdrPane !== undefined && herdrPane.length > 0) {
 		return {
 			transport: {
 				name: "herdr",
 				command: options.env.HERDR_BIN_PATH?.trim() || "herdr",
-				capture: ["pane", "capture", herdrPane],
+				capture: ["pane", "read", herdrPane],
 				send: (key) => ["pane", "send-keys", herdrPane, key],
 			},
-			cause,
+			cause: "HERDR_PANE_ID presente",
 		}
+	}
+
+	const kitty = kittyTransport(options.env)
+	let cause = "sin KITTY_LISTEN_ON ni KITTY_WINDOW_ID"
+	if (kitty !== undefined) {
+		const probe = await runCommand(options, kitty.command, kitty.probe ?? [], timeoutMs)
+		if (probe.ok && probe.stdout.trim().length > 0) return { transport: kitty, cause }
+		cause = `kitty no responde (${probe.cause ?? "sin salida"})`
 	}
 
 	const tmuxPane = options.env.TMUX_PANE?.trim()
