@@ -1,22 +1,23 @@
-# Slice 02
+# Slice 03
 
 - responsable: gentle-ai-worker
-- specs: S2, S6, S8
+- specs: S3
 - base: slice 00 — acumulativo; aplicar los directorios 01, 02 y 03 en orden sobre e6a441d deja el árbol idéntico al worktree resultante
 - archivos: versiones completas de los archivos tocados por este slice (no parches)
 
 ## numstat
 
 ```text
-81	14	extensions/session-monitor.ts
-93	0	tests/session-monitor-progress.test.ts
+7	4	README.md
+10	0	tests/session-monitor-progress.test.ts
+28	0	odd/tasks/consultivos.md
 ```
 
 ## Commit
 
 ```text
-fix(monitor): route only to live orchestrators and stop the liveness oracle
+docs(monitor): document the consultive fixes and align the progress example
 
-Spec: odd/tasks/consultivos.md, S2, S6, S8
-Risk: item 3 (changes orchestrator routing, lease heartbeats and lease pruning for every watched session)
+Spec: odd/tasks/consultivos.md, S3
+Risk: item 3 (changes the documented progress report format and the consultive specs)
 ```
