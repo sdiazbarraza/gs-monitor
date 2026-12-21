@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 /**
- * gs-tab — open a new kitty tab running gentle-shell and activate a persona in it.
+ * gs-tab — open a new tab running gentle-shell and activate a persona in it.
  *
  * `gs-tab <persona>` validates the persona against the markdown files the persona package discovers
- * (`<cwd>/.pi/personas` and the agent home personas directory), asks kitty for a new tab running
- * `gentle-shell`, waits (bounded) until that session is up, and then types
- * `/gentle:session-persona <persona>` into it. With no argument or an unknown persona it prints the
- * usage to stderr and opens nothing. Any failure after the tab exists closes that tab again, prints one
- * line to stderr and exits non-zero, so no half-open session is left behind.
+ * (`<cwd>/.pi/personas` and the agent home personas directory), opens a new tab running `gentle-shell`
+ * in the transport the process is running under — herdr when `HERDR_ENV=1` with a workspace, kitty
+ * otherwise — waits (bounded) until that session is up, and then types `/gentle:session-persona
+ * <persona>` into it. With no argument or an unknown persona it prints the usage to stderr and opens
+ * nothing. Any failure after the tab exists closes that tab again, prints one line to stderr and exits
+ * non-zero, so no half-open session is left behind.
  *
- * Node builtins only: kitty is driven through `child_process.execFile` with a timeout per command.
+ * Node builtins only: the terminal is driven through `child_process.execFile` with a timeout per command.
  */
 
 import { execFile } from "node:child_process"
-import { readdirSync } from "node:fs"
+import { readdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -23,7 +24,10 @@ const PERSONA_COMMAND = "/gentle:session-persona"
 const KITTEN = "kitten"
 const GENTLE_SHELL = "gentle-shell"
 
-export const USAGE = `Uso: gs-tab <persona> — abre una pestaña nueva de kitty con ${GENTLE_SHELL} y activa la persona: ${PERSONA_COMMAND} <persona>.`
+export const USAGE = `Uso: gs-tab <persona> — abre una pestaña nueva con ${GENTLE_SHELL} (herdr si la sesión corre dentro de herdr, si no kitty) y activa la persona: ${PERSONA_COMMAND} <persona>.`
+
+/** The prompt placeholder gentle-shell paints once the session accepts input. */
+const HERDR_READY_MARKER = "type, or / for commands"
 
 const PERSONA_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const COMMAND_TIMEOUT_MS = 5000
@@ -140,6 +144,57 @@ export function parseWindowId(stdout) {
 	return match === null ? undefined : Number(match[1])
 }
 
+/** The herdr binary to drive: `HERDR_BIN_PATH` when set, else `herdr` on `PATH`. */
+export function herdrBinary(env) {
+	return env?.HERDR_BIN_PATH?.trim() || "herdr"
+}
+
+/** The workspace this process runs inside, or undefined when it is not a herdr-managed pane. */
+export function herdrWorkspace(env) {
+	if (env?.HERDR_ENV?.trim() !== "1") return undefined
+	const workspace = env?.HERDR_WORKSPACE_ID?.trim()
+	return workspace === undefined || workspace.length === 0 ? undefined : workspace
+}
+
+export function buildHerdrTabCreateArgs(env, cwd, label) {
+	const workspace = herdrWorkspace(env)
+	if (workspace === undefined) return undefined
+	return ["tab", "create", "--workspace", workspace, "--cwd", cwd, "--label", label, "--no-focus"]
+}
+
+/** `herdr tab create` prints JSON: the new tab and its root pane. */
+export function parseHerdrTab(stdout) {
+	try {
+		const parsed = JSON.parse(String(stdout))
+		const tabId = parsed?.result?.tab?.tab_id
+		const paneId = parsed?.result?.root_pane?.pane_id
+		if (typeof tabId !== "string" || typeof paneId !== "string") return undefined
+		return { tabId, paneId }
+	} catch {
+		return undefined
+	}
+}
+
+export function buildHerdrShellArgs(env, paneId) {
+	if (herdrWorkspace(env) === undefined) return undefined
+	return ["pane", "run", paneId, GENTLE_SHELL]
+}
+
+export function buildHerdrReadArgs(env, paneId) {
+	if (herdrWorkspace(env) === undefined) return undefined
+	return ["pane", "read", paneId, "--source", "visible"]
+}
+
+export function buildHerdrPersonaArgs(env, paneId, persona) {
+	if (herdrWorkspace(env) === undefined) return undefined
+	return ["pane", "run", paneId, personaCommand(persona)]
+}
+
+export function buildHerdrCloseArgs(env, tabId) {
+	if (herdrWorkspace(env) === undefined) return undefined
+	return ["tab", "close", tabId]
+}
+
 async function main(argv) {
 	const cwd = process.cwd()
 	const plan = planLaunch(argv, readPersonaIds(personaSearchDirs(cwd, process.env)))
@@ -149,8 +204,12 @@ async function main(argv) {
 	}
 
 	const env = process.env
+	if (herdrWorkspace(env) !== undefined) {
+		await mainHerdr(env, cwd, plan.persona)
+		return
+	}
 	if (kittyBaseArgs(env) === undefined) {
-		fail("kitty no expone control remoto (KITTY_LISTEN_ON ausente); configura listen_on y reinicia kitty", 1)
+		fail("ni herdr (HERDR_ENV/HERDR_WORKSPACE_ID) ni kitty (KITTY_LISTEN_ON) disponibles; configura uno y reintenta", 1)
 		return
 	}
 
@@ -187,6 +246,49 @@ async function waitForSession(env, windowId) {
 		if (screen.ok === true) {
 			const text = screen.stdout.trim()
 			if (text.length > 0 && text === previous) return
+			previous = text
+		}
+		await sleep(POLL_INTERVAL_MS)
+	}
+	throw new Error(`la sesión no llegó a estar lista en ${Math.round((MAX_POLLS * POLL_INTERVAL_MS) / 1000)} s`)
+}
+
+/**
+ * The herdr path: a new tab with a plain shell, `gentle-shell` typed into its pane, the prompt painted by
+ * gentle-shell awaited, and the persona command typed once the session accepts input.
+ */
+async function mainHerdr(env, cwd, persona) {
+	const binary = herdrBinary(env)
+	const created = await run(binary, buildHerdrTabCreateArgs(env, cwd, persona))
+	if (created.ok !== true) {
+		fail(`no se pudo abrir la pestaña: ${cause(created)}`, 1)
+		return
+	}
+	const tab = parseHerdrTab(created.stdout)
+	if (tab === undefined) {
+		fail(`herdr tab create no devolvió la pestaña: ${cause(created)}`, 1)
+		return
+	}
+	try {
+		const shell = await run(binary, buildHerdrShellArgs(env, tab.paneId))
+		if (shell.ok !== true) throw new Error(`no se pudo lanzar gentle-shell: ${cause(shell)}`)
+		await waitForHerdrSession(binary, env, tab.paneId)
+		const sent = await run(binary, buildHerdrPersonaArgs(env, tab.paneId, persona))
+		if (sent.ok !== true) throw new Error(`no se pudo escribir la persona: ${cause(sent)}`)
+	} catch (error) {
+		await run(binary, buildHerdrCloseArgs(env, tab.tabId))
+		fail(errorMessage(error), 1)
+	}
+}
+
+/** Polls the pane until gentle-shell paints its input prompt and stays there between two reads. Bounded. */
+async function waitForHerdrSession(binary, env, paneId) {
+	let previous
+	for (let poll = 0; poll < MAX_POLLS; poll += 1) {
+		const screen = await run(binary, buildHerdrReadArgs(env, paneId))
+		if (screen.ok === true) {
+			const text = screen.stdout.trim()
+			if (text.includes(HERDR_READY_MARKER) && text === previous) return
 			previous = text
 		}
 		await sleep(POLL_INTERVAL_MS)
@@ -237,7 +339,16 @@ function fail(message, code) {
 	process.exitCode = code
 }
 
-const invoked = process.argv[1] === undefined ? "" : resolve(process.argv[1])
-if (invoked === fileURLToPath(import.meta.url)) {
+/** The real path of a file, or the value as given when it cannot be resolved (a missing path, a stub). */
+function real(path) {
+	try {
+		return realpathSync(path)
+	} catch {
+		return path
+	}
+}
+
+const invoked = process.argv[1] === undefined ? "" : real(resolve(process.argv[1]))
+if (invoked === real(fileURLToPath(import.meta.url))) {
 	void main(process.argv.slice(2))
 }

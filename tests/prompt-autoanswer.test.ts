@@ -117,7 +117,7 @@ test("rule 1: a cross-session select chooses 'Allow for this session' over herdr
 	await harness.emit("select", CROSS_SESSION_TITLE)
 
 	assert.deepEqual(harness.keys, ["Down", "Enter"])
-	assert.deepEqual(harness.calls[0]?.args, ["pane", "capture", "pane-1"])
+	assert.deepEqual(harness.calls[0]?.args, ["pane", "read", "pane-1"])
 	assert.deepEqual(sentKeys(harness), [
 		["pane", "send-keys", "pane-1", "Down"],
 		["pane", "send-keys", "pane-1", "Enter"],
@@ -310,10 +310,33 @@ test("without kitty, HERDR_PANE_ID and TMUX_PANE one no disponible warning is no
 	assert.match(harness.notifications[0]?.message ?? "", /^prompt-autoanswer · no disponible: .*decide tú\.$/)
 })
 
-test("the kitty transport wins over herdr and tmux and sends only Down and Enter", async () => {
+test("herdr wins over an inherited kitty and tmux and sends only Down and Enter", async () => {
 	const pane = paneWithOptions(["Allow once", "Allow for this session", "Deny"])
 	const harness = createHarness({
 		env: kittyEnv({ HERDR_PANE_ID: "pane-1", TMUX_PANE: "%3" }),
+		screen: () => pane.screen(),
+		onKey: (key) => pane.key(key),
+	})
+
+	await harness.emit("select", CROSS_SESSION_TITLE)
+
+	assert.deepEqual(harness.keys, ["Down", "Enter"])
+	assert.deepEqual(harness.calls[0]?.args, ["pane", "read", "pane-1"])
+	assert.deepEqual(sentKeys(harness), [
+		["pane", "send-keys", "pane-1", "Down"],
+		["pane", "send-keys", "pane-1", "Enter"],
+	])
+	for (const call of harness.calls) {
+		assert.equal(call.command, "herdr")
+		assert.equal(call.options?.timeout, EXEC_TIMEOUT_MS)
+	}
+	assert.deepEqual(harness.notifications, [])
+})
+
+test("the kitty transport wins over tmux when no herdr pane is set", async () => {
+	const pane = paneWithOptions(["Allow once", "Allow for this session", "Deny"])
+	const harness = createHarness({
+		env: kittyEnv({ TMUX_PANE: "%3" }),
 		screen: () => pane.screen(),
 		onKey: (key) => pane.key(key),
 	})
@@ -363,10 +386,10 @@ test("a kitty target outside the safe roots still gets the unsafe warning and ze
 	assert.deepEqual(harness.notifications, [{ message: "acceso no auto-aprobado (/tmp/out.md); decide tú.", level: "warning" }])
 })
 
-test("a kitty that does not respond is skipped in favour of herdr", async () => {
+test("a kitty that does not respond is skipped in favour of tmux", async () => {
 	const pane = paneWithOptions(["Allow once", "Allow for this session"])
 	const harness = createHarness({
-		env: kittyEnv({ HERDR_PANE_ID: "pane-1" }),
+		env: kittyEnv({ TMUX_PANE: "%3" }),
 		screen: () => pane.screen(),
 		kittyLsExit: 1,
 		kittyLsStderr: "Failed to connect to unix:/tmp/kitty-test",
@@ -376,8 +399,8 @@ test("a kitty that does not respond is skipped in favour of herdr", async () => 
 	await harness.emit("select", CROSS_SESSION_TITLE)
 
 	assert.deepEqual(harness.calls[0]?.args, ["@", "--to", KITTY_SOCKET, "ls", "--output-format", "json"])
-	assert.equal(harness.calls[1]?.command, "herdr")
-	assert.deepEqual(harness.calls[1]?.args, ["pane", "capture", "pane-1"])
+	assert.equal(harness.calls[1]?.command, "tmux")
+	assert.deepEqual(harness.calls[1]?.args, ["capture-pane", "-p", "-t", "%3"])
 	assert.deepEqual(harness.keys, ["Down", "Enter"])
 	assert.deepEqual(harness.notifications, [])
 })
