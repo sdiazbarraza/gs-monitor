@@ -1535,6 +1535,9 @@ test("a pending notice closes as auto-resolved with observed evidence when its s
 		const noticePath = noticeLogPath(store, CHILD)
 		assert.equal(readNoticeLatest(noticePath).status, "pending")
 
+		// The session's lease has expired (it is no longer live) and then its file disappears: that is a real
+		// disappearance, unlike a transient scan miss while the lease is still live (R4-ghostclose).
+		writeSessionLease(store.notices, CHILD, NOW - 100_000, 60_000, NOW - 40_000)
 		rmSync(file)
 		await harness.timers.tick()
 		assert.equal(existsSync(noticePath), true, "the closed notice must keep a record")
@@ -2474,6 +2477,179 @@ test("S26: resolveNotice exhausts its bounded lease retries with a contention er
 			harness.ctx,
 		))[0] as { continue?: boolean } | undefined
 		assert.equal(ended?.continue, true, "the pending notice still blocks the turn through the normal path")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- consultivos: open findings R3/R4
+
+function writeSessionLease(root: string, sessionId: string, heartbeatAtMs: number, ttlMs: number, expiresAtMs: number): void {
+	mkdirSync(join(root, ".leases"), { recursive: true })
+	writeFileSync(
+		join(root, ".leases", `${sessionId}.json`),
+		`${JSON.stringify({
+			schema: "gs-monitor.session-lease/v1",
+			sessionId,
+			heartbeatAtMs,
+			ttlMs,
+			expiresAtMs,
+		})}\n`,
+	)
+}
+
+test("auto-resolved never marks relaunched without a live successor in the same worktree/cwd (R3-3)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		// The session advanced, its lease expired and there is no live successor in the same worktree.
+		store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 30_000,
+		})
+		writeSessionLease(store.notices, CHILD, NOW - 100_000, 60_000, NOW - 40_000)
+		const idle = await import("../extensions/lib/idle-notice.ts")
+		const state = await import("../extensions/lib/session-state.ts")
+		const scan = state.createSessionStateReader().scan(store.sessions, { nowMs: NOW, thresholdMs: 300_000 })
+		const session = scan.sessions.find((entry) => entry.sessionId === CHILD)
+		assert.ok(session)
+		assert.equal(session.phase, "advancing")
+		await idle.syncNoticeRecords(store.notices, [], scan.sessions, NOW)
+
+		const closed = readNoticeLatest(noticePath) as { status?: string; reason?: string; evidence?: { state?: string } }
+		assert.equal(closed.status, "auto-resolved")
+		assert.notEqual(closed.reason, "relaunched")
+		assert.equal(closed.reason, "advanced")
+		assert.equal(closed.evidence?.state, "advancing")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("delivery and dead-letter writes fail closed under a foreign writer lease and honor CAS (R4-unfenced-delivery-writes)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		const before = readFileSync(noticePath, "utf8")
+		writeForeignWriterLease(store.notices, NOW + 1_000_000)
+		await harness.pi.emit(
+			"before_agent_start",
+			{ type: "before_agent_start", messageType: "user", prompt: "hola" },
+			harness.ctx,
+		)
+		assert.equal(
+			readFileSync(noticePath, "utf8"),
+			before,
+			"a foreign writer lease must fence every delivery write",
+		)
+
+		// A compare-and-swap rejection must not be reported as delivered.
+		rmSync(join(store.notices, ".writer.json"))
+		const idle = await import("../extensions/lib/idle-notice.ts")
+		const current = idle.readNoticeRecords(store.notices).records.find((entry) => entry.sessionId === CHILD)
+		assert.ok(current)
+		assert.equal(idle.publishNoticeRecord(store.notices, { ...current, minutes: current.minutes + 1 }), true)
+		const stale = idle.deliverNoticeRecords(store.notices, [current], NOW, 3)
+		assert.equal(stale.delivered.length, 0)
+		assert.equal(stale.deadLettered.length, 0)
+		assert.equal(readNoticeLatest(noticePath).deliveryAttempts ?? 0, 0)
+
+		// Dead-lettering is fenced too: with a foreign writer the notice stays pending.
+		const latest = idle.readNoticeRecords(store.notices).records.find((entry) => entry.sessionId === CHILD)
+		assert.ok(latest)
+		assert.equal(idle.publishNoticeRecord(store.notices, { ...latest, deliveryAttempts: 5 }), true)
+		const pending = idle.readNoticeRecords(store.notices).records.find((entry) => entry.sessionId === CHILD)
+		assert.ok(pending)
+		const pendingBefore = readFileSync(noticePath, "utf8")
+		writeForeignWriterLease(store.notices, NOW + 1_000_000)
+		const dead = idle.deliverNoticeRecords(store.notices, [pending], NOW, 2)
+		assert.equal(dead.deadLettered.length, 0)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+		assert.equal(readFileSync(noticePath, "utf8"), pendingBefore)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice is not closed as disappeared while its session lease is live (R4-ghostclose)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			openTool: "edit",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		// A transient scan miss while the lease is still live is not a disappearance.
+		rmSync(file)
+		await harness.timers.tick()
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		// Once the lease expires with no session file, the notice closes as disappeared.
+		harness.clock.now = NOW + 91_000
+		await harness.timers.tick()
+		const closed = readNoticeLatest(noticePath) as { status?: string; reason?: string }
+		assert.equal(closed.status, "auto-resolved")
+		assert.equal(closed.reason, "disappeared")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("writer lease contention during background reconciliation is not painted as a degradation (R4-standing-false-degradation-line)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		assert.equal(readNoticeLatest(noticeLogPath(store, CHILD)).status, "pending")
+		writeForeignWriterLease(store.notices, NOW + 1_000_000)
+		await harness.timers.tick()
+		const painted = harness.ui.painted("session-monitor")
+		assert.ok(
+			!painted.some((line) => /\.writer\.json|otro escritor/i.test(line)),
+			`writer contention is healthy operation, not a degradation: ${JSON.stringify(painted)}`,
+		)
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}
