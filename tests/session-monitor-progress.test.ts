@@ -2583,6 +2583,16 @@ test("a session with no live orchestrator degrades visibly instead of routing to
 	}
 })
 
+test("README progress example carries the persona header of delivered reports (R3-5/R4-format)", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8")
+	const section = readme.split("### The progress report delivered to the orchestrator")[1] ?? ""
+	const block = /```text\n([\s\S]*?)```/.exec(section)?.[1] ?? ""
+	assert.ok(
+		block.startsWith("[session-ada]\n\nsession-monitor · avance de ada · "),
+		`expected the progress example to start with [session-ada], got ${JSON.stringify(block.slice(0, 80))}`,
+	)
+})
+
 test("delivery and dead-letter writes fail closed under a foreign writer lease and honor CAS (R4-unfenced-delivery-writes)", async () => {
 	const store = makeStore()
 	try {
