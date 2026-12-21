@@ -347,3 +347,218 @@ test("pr-monitor announces to the orchestrator and keeps pending notices for app
 	}
 })
 
+test("a PR notice is re-injected on every orchestrator turn until the state changes, and pruned when the PR closes", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const calls: ExecCall[] = []
+		const clock = { now: NOW }
+		const prs: unknown[] = [
+			{
+				number: 14,
+				title: "Red",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				labels: [{ name: "session:yoly" }],
+				reviewDecision: "APPROVED",
+			},
+		]
+		const ui = makeUI()
+		const prTimers = makeTimers()
+		const prPi = makePi()
+		prMonitor(prPi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, GS_MONITOR_NOTICES_DIR: store.notices },
+			exec: ghExec(() => prs, calls),
+			timers: prTimers.timers,
+			now: () => clock.now,
+		})
+		const orchCtx = prContext(ui, ORCHESTRATOR)
+		await prPi.run("pr-monitor", "on", orchCtx)
+		assert.equal(existsSync(join(store.prNotices, "pr-14.jsonl")), true)
+		assert.equal(noticeByNumber(store, 14)?.status, "pending")
+
+		// The orchestrator's own monitor re-injects the pending PR notice on every turn as hidden context.
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const first = (await prPi.emit("before_agent_start", startEvent, orchCtx))[0] as
+			| { message?: { customType?: string; content?: string; display?: boolean } }
+			| undefined
+		assert.equal(first?.message?.customType, PR_NOTICE_MESSAGE_TYPE)
+		assert.equal(first?.message?.display, false)
+		const content = String(first?.message?.content ?? "")
+		assert.match(content, new RegExp(`^pr-monitor · aviso PENDIENTE del PR #14 en ${REPO}`))
+		assert.match(content, /checks: falla/)
+		assert.match(content, /rúbrica: paso 1 · checks rojos: actuar/)
+		assert.match(content, /acción obligatoria: actuar sobre checks rojos del PR #14/)
+		assert.match(content, /resolvePrDecision\(\{ pr: 14/)
+
+		const second = (await prPi.emit("before_agent_start", startEvent, orchCtx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.equal(second?.message?.content, content)
+
+		const turnEnd = {
+			type: "turn_end",
+			outcome: "completed",
+			toolResults: [],
+			entries: [],
+		}
+		const ended = (await prPi.emit("turn_end", turnEnd, orchCtx))[0] as
+			| { continue?: boolean; entries?: { customType?: string; content?: string }[] }
+			| undefined
+		assert.equal(ended?.continue, true)
+		assert.equal(ended?.entries?.at(-1)?.customType, PR_NOTICE_MESSAGE_TYPE)
+		assert.match(String(ended?.entries?.at(-1)?.content ?? ""), /aviso PENDIENTE del PR #14/)
+
+		// The state changes: the checks go green, so the red notice clears.
+		prs[0] = {
+			number: 14,
+			title: "Red",
+			statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+			labels: [{ name: "session:yoly" }],
+			reviewDecision: "APPROVED",
+		}
+		clock.now += 120_000
+		await prTimers.tick()
+		assert.equal(pendingRecords(store).length, 0)
+		assert.equal(noticeByNumber(store, 14)?.status, "closed")
+		assert.equal(noticeByNumber(store, 14)?.reason, "nothing-to-do")
+		assert.equal((await prPi.emit("before_agent_start", startEvent, orchCtx))[0], undefined)
+
+		// A closed or merged PR vanishes from `gh pr list`: its pending notice is pruned too.
+		prs[0] = {
+			number: 14,
+			title: "Red",
+			statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+			labels: [{ name: "session:yoly" }],
+			reviewDecision: "APPROVED",
+		}
+		clock.now += 120_000
+		await prTimers.tick()
+		assert.equal(pendingRecords(store).length, 1)
+		prs.length = 0
+		clock.now += 120_000
+		await prTimers.tick()
+		assert.equal(pendingRecords(store).length, 0)
+		assert.equal(noticeByNumber(store, 14)?.status, "closed")
+		assert.equal(noticeByNumber(store, 14)?.reason, "disappeared")
+		assert.equal((await prPi.emit("before_agent_start", startEvent, orchCtx))[0], undefined)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a PR notice addresses the orchestrator session even when pr-monitor runs in another session", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const calls: ExecCall[] = []
+		const prs = [
+			{
+				number: 21,
+				title: "Needs review",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+				labels: [{ name: "session:chongo" }],
+				reviewDecision: "REVIEW_REQUIRED",
+			},
+		]
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		prMonitor(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, GS_MONITOR_NOTICES_DIR: store.notices },
+			exec: ghExec(() => prs, calls),
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		await pi.run("pr-monitor", "on", prContext(ui, CHILD))
+
+		// The activating child session gets only the public announcement; the durable notice is addressed to the orchestrator.
+		assert.equal(pi.sent.length, 1)
+		assert.equal(pi.sent[0]?.message.customType, PR_MESSAGE_TYPE)
+		assert.match(String(pi.sent[0]?.message.content ?? ""), /sesión responsable: session:chongo/)
+		assert.equal(pi.sent.filter((entry) => entry.message.customType === PR_NOTICE_MESSAGE_TYPE).length, 0)
+		const record = noticeByNumber(store, 21)
+		assert.ok(record, "expected a pending PR notice")
+		assert.equal(record?.status, "pending")
+		assert.equal(record?.schema, PR_NOTICE_SCHEMA)
+		assert.equal(record?.pr, 21)
+		assert.equal(record?.orchestratorSessionId, ORCHESTRATOR)
+		assert.equal(record?.category, "escalate")
+		assert.equal(record?.actionable, true)
+		assert.equal(record?.reviewRequested, true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a commented PR notice clears when its comments are gone and an approved one when approval is removed", async () => {
+	const store = makeStore()
+	try {
+		store.writeOrchestrator()
+		const calls: ExecCall[] = []
+		const clock = { now: NOW }
+		const prs: unknown[] = [
+			{
+				number: 30,
+				title: "Comments",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+				labels: [{ name: "session:dona" }],
+				reviewDecision: "CHANGES_REQUESTED",
+				reviews: [{ state: "COMMENTED", body: "looks off" }],
+			},
+			{
+				number: 31,
+				title: "Approved",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+				labels: [{ name: "status:approved" }, { name: "session:dona" }],
+				reviewDecision: "APPROVED",
+			},
+		]
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		prMonitor(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, GS_MONITOR_NOTICES_DIR: store.notices },
+			exec: ghExec(() => prs, calls),
+			timers: timers.timers,
+			now: () => clock.now,
+		})
+		await pi.run("pr-monitor", "on", prContext(ui, ORCHESTRATOR))
+		const firstReport = String(
+			pi.sent.filter((entry) => entry.message.customType === PR_MESSAGE_TYPE).at(-1)?.message.content ?? "",
+		)
+		assert.match(firstReport, /#30 · Comments · .*aviso PENDIENTE: comentarios nuevos/)
+		assert.match(firstReport, /#31 · Approved · .*aviso PENDIENTE: aprobado/)
+		assert.equal(pendingRecords(store).length, 0)
+		for (const pr of [30, 31]) {
+			assert.equal(noticeByNumber(store, pr)?.status, "closed")
+			assert.equal(noticeByNumber(store, pr)?.reason, "nothing-to-do")
+		}
+
+		prs[0] = {
+			number: 30,
+			title: "Comments",
+			statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+			labels: [{ name: "session:dona" }],
+			reviewDecision: "CHANGES_REQUESTED",
+			reviews: [],
+		}
+		prs[1] = {
+			number: 31,
+			title: "Approved",
+			statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+			labels: [{ name: "session:dona" }],
+			reviewDecision: "CHANGES_REQUESTED",
+		}
+		clock.now += 120_000
+		await timers.tick()
+		assert.equal(pendingRecords(store).length, 0)
+		const lastReport = String(
+			pi.sent.filter((entry) => entry.message.customType === PR_MESSAGE_TYPE).at(-1)?.message.content ?? "",
+		)
+		assert.doesNotMatch(lastReport, /aviso PENDIENTE/)
+		assert.equal(noticeByNumber(store, 30)?.status, "closed")
+		assert.equal(noticeByNumber(store, 31)?.status, "closed")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
