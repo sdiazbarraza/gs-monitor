@@ -17,9 +17,10 @@
  * SAFE_ROOTS lists the repository root and its worktrees directory; edit the array to add the
  * directories this machine may read and write without asking (one absolute path per entry).
  *
- * Keys go through `pi.exec` to the terminal that owns the session. The kitty transport (`kitten @`) is
- * chosen first, but only when its remote control answers; then herdr when HERDR_PANE_ID is set (binary in
- * HERDR_BIN_PATH, else `herdr`), then tmux when TMUX_PANE is set. Everything is bounded by
+ * Keys go through `pi.exec` to the terminal that owns the session. herdr (HERDR_PANE_ID, binary in
+ * HERDR_BIN_PATH, else `herdr`) is chosen first because its pane identity is explicit while kitty env is
+ * often inherited from the outer terminal; then the kitty transport (`kitten @`) but only when its remote
+ * control answers; then tmux when TMUX_PANE is set. Everything is bounded by
  * COMMAND_TIMEOUT_MS, and every failure ends in one "no disponible" warning, never in an exception. In a
  * child session (GENTLE_PI_AGENTS_CHILD=1) the extension does nothing.
  */
@@ -163,32 +164,33 @@ function matchRule(event: PromptEvent): Rule | undefined {
 }
 
 /**
- * The kitty transport is preferred, but only after `kitten @ ls` answers: a kitty without remote control
- * must fall through to herdr or tmux instead of swallowing the key presses. Without any transport the
- * cause of each unavailable one is reported in a single warning.
+ * herdr is preferred when HERDR_PANE_ID is set: the pane identity is explicit, while kitty env is often
+ * inherited from the outer terminal a herdr pane lives in. Then kitty, but only after `kitten @ ls` answers: a
+ * kitty without remote control must fall through to tmux instead of swallowing the key presses. Without any
+ * transport the cause of each unavailable one is reported in a single warning.
  */
 async function resolveTransport(
 	pi: ExtensionHost,
 	env: Record<string, string | undefined>,
 ): Promise<{ transport?: Transport; cause: string }> {
+	const herdrPane = env.HERDR_PANE_ID?.trim()
+	if (herdrPane) {
+		return {
+			transport: {
+				command: env.HERDR_BIN_PATH?.trim() || "herdr",
+				capture: ["pane", "read", herdrPane],
+				send: (key) => ["pane", "send-keys", herdrPane, key],
+			},
+			cause: "HERDR_PANE_ID presente",
+		}
+	}
+
 	const kitty = kittyTransport(env)
 	let cause = "sin KITTY_LISTEN_ON ni KITTY_WINDOW_ID"
 	if (kitty !== undefined) {
 		const probe = await runCommand(pi, kitty.command, kitty.probe ?? [])
 		if (probe.ok && probe.stdout.trim().length > 0) return { transport: kitty, cause }
 		cause = `kitty no responde (${probe.cause ?? "sin salida"})`
-	}
-
-	const herdrPane = env.HERDR_PANE_ID?.trim()
-	if (herdrPane) {
-		return {
-			transport: {
-				command: env.HERDR_BIN_PATH?.trim() || "herdr",
-				capture: ["pane", "capture", herdrPane],
-				send: (key) => ["pane", "send-keys", herdrPane, key],
-			},
-			cause,
-		}
 	}
 
 	const tmuxPane = env.TMUX_PANE?.trim()

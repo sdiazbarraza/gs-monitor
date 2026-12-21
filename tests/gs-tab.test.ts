@@ -2,12 +2,20 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
 	buildCloseWindowArgs,
+	buildHerdrCloseArgs,
+	buildHerdrPersonaArgs,
+	buildHerdrReadArgs,
+	buildHerdrShellArgs,
+	buildHerdrTabCreateArgs,
 	buildLaunchArgs,
 	buildLsArgs,
 	buildSendKeyArgs,
 	buildSendTextArgs,
+	herdrBinary,
+	herdrWorkspace,
 	kittyBaseArgs,
 	parseArguments,
+	parseHerdrTab,
 	parseWindowId,
 	personaCommand,
 	personaIds,
@@ -101,4 +109,52 @@ test("personas are discovered under the project and the agent home", () => {
 		"/home/dona/.gentle-shell/agent/personas",
 	])
 	assert.deepEqual(personaIds(["dona.md", "polar.md", "notes.txt", ".hidden.md"]), ["dona", "polar"])
+})
+
+const HERDR_ENV = { HERDR_ENV: "1", HERDR_WORKSPACE_ID: "w1", HERDR_BIN_PATH: "/opt/herdr" }
+
+test("inside a herdr pane the tab, shell, read, persona and close commands target the pane", () => {
+	assert.equal(herdrWorkspace(HERDR_ENV), "w1")
+	assert.equal(herdrBinary(HERDR_ENV), "/opt/herdr")
+	assert.equal(herdrBinary({}), "herdr")
+	assert.deepEqual(buildHerdrTabCreateArgs(HERDR_ENV, "/home/dona/Proyectos/koru", "dona"), [
+		"tab",
+		"create",
+		"--workspace",
+		"w1",
+		"--cwd",
+		"/home/dona/Proyectos/koru",
+		"--label",
+		"dona",
+		"--no-focus",
+	])
+	assert.deepEqual(buildHerdrShellArgs(HERDR_ENV, "w1:p9"), ["pane", "run", "w1:p9", "gentle-shell"])
+	assert.deepEqual(buildHerdrReadArgs(HERDR_ENV, "w1:p9"), ["pane", "read", "w1:p9", "--source", "visible"])
+	assert.deepEqual(buildHerdrPersonaArgs(HERDR_ENV, "w1:p9", "dona"), [
+		"pane",
+		"run",
+		"w1:p9",
+		"/gentle:session-persona dona",
+	])
+	assert.deepEqual(buildHerdrCloseArgs(HERDR_ENV, "w1:t9"), ["tab", "close", "w1:t9"])
+})
+
+test("outside herdr every herdr command is unavailable and kitty stays the transport", () => {
+	assert.equal(herdrWorkspace({}), undefined)
+	assert.equal(herdrWorkspace({ HERDR_ENV: "1" }), undefined)
+	assert.equal(buildHerdrTabCreateArgs({}, "/tmp", "dona"), undefined)
+	assert.equal(buildHerdrShellArgs({}, "w1:p9"), undefined)
+	assert.equal(buildHerdrReadArgs({}, "w1:p9"), undefined)
+	assert.equal(buildHerdrPersonaArgs({}, "w1:p9", "dona"), undefined)
+	assert.equal(buildHerdrCloseArgs({}, "w1:t9"), undefined)
+})
+
+test("the herdr tab output is read back as the tab and its root pane", () => {
+	const stdout = JSON.stringify({
+		id: "cli:tab:create",
+		result: { tab: { tab_id: "w1:t9" }, root_pane: { pane_id: "w1:p9" } },
+	})
+	assert.deepEqual(parseHerdrTab(stdout), { tabId: "w1:t9", paneId: "w1:p9" })
+	assert.equal(parseHerdrTab("not json"), undefined)
+	assert.equal(parseHerdrTab(JSON.stringify({ result: { tab: {} } })), undefined)
 })
