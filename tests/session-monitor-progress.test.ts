@@ -2542,6 +2542,47 @@ test("auto-resolved never marks relaunched without a live successor in the same 
 	}
 })
 
+test("orchestrator routing only chooses a live orchestrator session and degrades when none is live (R3-6/R4-route)", async () => {
+	const store = makeStore()
+	try {
+		const oldOrch = "01a27171-0000-7000-8000-0000000000a1"
+		const newOrch = "01a27171-0000-7000-8000-0000000000a2"
+		store.writeSession({ sessionId: CHILD, persona: "polar", name: "hija", mtimeMs: NOW - 30_000 })
+		store.writeSession({ sessionId: oldOrch, persona: "orquestador", cwd: KORU_CWD, mtimeMs: NOW - 30_000 })
+		store.writeSession({ sessionId: newOrch, persona: "orquestador", cwd: KORU_CWD, mtimeMs: NOW - 30_000 })
+		writeSessionLease(store.notices, oldOrch, NOW, 60_000, NOW + 60_000)
+		writeSessionLease(store.notices, newOrch, NOW - 100_000, 60_000, NOW - 40_000)
+		await activate(store, { sessionId: "01a27171-0000-7000-8000-0000000000ff" })
+
+		const record = JSON.parse(readFileSync(join(store.progress, `${CHILD}.json`), "utf8")) as {
+			orchestratorSessionId?: string
+		}
+		assert.equal(record.orchestratorSessionId, oldOrch, "the closed newest orchestrator must not receive the report")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session with no live orchestrator degrades visibly instead of routing to a closed one (R4-route)", async () => {
+	const store = makeStore()
+	try {
+		const closedOrch = "01a27171-0000-7000-8000-0000000000a3"
+		store.writeSession({ sessionId: CHILD, persona: "polar", name: "hija", mtimeMs: NOW - 30_000 })
+		store.writeSession({ sessionId: closedOrch, persona: "orquestador", cwd: KORU_CWD, mtimeMs: NOW - 30_000 })
+		writeSessionLease(store.notices, closedOrch, NOW - 100_000, 60_000, NOW - 40_000)
+		const harness = await activate(store, { sessionId: "01a27171-0000-7000-8000-0000000000ff" })
+
+		assert.equal(existsSync(join(store.progress, `${CHILD}.json`)), false)
+		const painted = harness.ui.painted("session-monitor")
+		assert.ok(
+			painted.some((line) => /no disponible: .*orquestadora/i.test(line)),
+			`expected one no disponible line about the missing live orchestrator, got ${JSON.stringify(painted)}`,
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 test("delivery and dead-letter writes fail closed under a foreign writer lease and honor CAS (R4-unfenced-delivery-writes)", async () => {
 	const store = makeStore()
 	try {
@@ -2630,6 +2671,44 @@ test("a pending notice is not closed as disappeared while its session lease is l
 	}
 })
 
+test("a never-leased dead newer session does not become a live successor nor suppress an older notice closure (R3-002)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_LEASE_TTL_MS: "60000" } })
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(readNoticeLatest(noticePath).status, "pending")
+
+		const newFile = store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 120_000,
+		})
+		store.writeTask({ id: "t2", parentSessionId: ORCHESTRATOR, sessionPath: newFile })
+		await harness.timers.tick()
+
+		const latest = readNoticeLatest(noticePath) as { status?: string; reason?: string }
+		assert.equal(latest.status, "pending")
+		assert.notEqual(latest.reason, "relaunched")
+		assert.equal(
+			existsSync(join(store.notices, ".leases", `${NEW_CHILD}.json`)),
+			false,
+			"observing a quiet never-leased session must not lease it",
+		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 test("writer lease contention during background reconciliation is not painted as a degradation (R4-standing-false-degradation-line)", async () => {
 	const store = makeStore()
 	try {
@@ -2650,6 +2729,20 @@ test("writer lease contention during background reconciliation is not painted as
 			!painted.some((line) => /\.writer\.json|otro escritor/i.test(line)),
 			`writer contention is healthy operation, not a degradation: ${JSON.stringify(painted)}`,
 		)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("expired leases of sessions no longer observed are pruned from the lease store (R4-lease-dir-unbounded)", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", cwd: WORKTREE_CWD, worktree: WORKTREE_ROOT, mtimeMs: NOW - 30_000 })
+		const harness = await activate(store)
+		const staleId = "01a27171-0000-7000-8000-0000000000ee"
+		writeSessionLease(store.notices, staleId, NOW - 200_000, 60_000, NOW - 140_000)
+		await harness.timers.tick()
+		assert.equal(existsSync(join(store.notices, ".leases", `${staleId}.json`)), false)
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}

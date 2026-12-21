@@ -98,6 +98,7 @@ import {
 	NOTICE_LEASE_TTL_MS,
 	NOTICE_MESSAGE_TYPE,
 	noticesFor,
+	pruneExpiredSessionLeases,
 	readNoticeMaxRetries,
 	readNoticeRecords,
 	readSessionLeases,
@@ -172,20 +173,56 @@ export const ORCHESTRATOR_PERSONA = "orquestador"
  * subagent children, so this is their route to the orchestrator; the orchestrator's own session reports to nobody.
  */
 /**
- * The recipient of a session that no subagent delegation names: the most recently active session carrying the
+ * The recipient of a session that no subagent delegation names: the most recently active live session carrying the
  * orchestrating persona. Sessions opened from a terminal tab (gs-tab) are never subagent children, so this is their
- * route to the orchestrator, whichever checkout they run in; the orchestrator's own session reports to nobody.
+ * route to the orchestrator, whichever checkout they run in; the orchestrator's own session reports to nobody. When
+ * `live` is given, only sessions whose liveness lease is unexpired are eligible (R3-6/R4-route), so a report is never
+ * routed to a closed session.
  */
-export function orchestratorOf(sessions: SessionState[], session: SessionState): string | undefined {
+export function orchestratorOf(
+	sessions: SessionState[],
+	session: SessionState,
+	live?: ReadonlySet<string>,
+): string | undefined {
 	if (session.persona === ORCHESTRATOR_PERSONA) return undefined
 	let chosen: SessionState | undefined
 	for (const candidate of sessions) {
 		if (candidate.persona !== ORCHESTRATOR_PERSONA) continue
 		if (candidate.sessionId === session.sessionId) continue
-		// Session ids order by creation time: the newest orchestrator session is the one the human opened last.
+		if (live !== undefined && !live.has(candidate.sessionId)) continue
+		// Session ids order by creation time: the newest live orchestrator session is the one the human opened last.
 		if (chosen === undefined || candidate.sessionId > chosen.sessionId) chosen = candidate
 	}
 	return chosen?.sessionId
+}
+
+/** The sessions whose liveness lease is still live, plus this process's own session, used for routing (S15, R4-route). */
+function liveRoutingIds(
+	sessions: readonly SessionState[],
+	own: string | undefined,
+	nowMs: number,
+	noticeRoot: string,
+): Set<string> {
+	const leases = readSessionLeases(noticeRoot)
+	const live = new Set<string>()
+	for (const session of sessions) {
+		if (isLeaseLive(leases.get(session.sessionId), nowMs)) live.add(session.sessionId)
+	}
+	if (own !== undefined) live.add(own)
+	return live
+}
+
+/** Whether a session has any orchestrator persona candidate at all, live or not, so a missing route can degrade visibly. */
+function hasOrchestratorCandidate(sessions: readonly SessionState[], session: SessionState): boolean {
+	return sessions.some(
+		(candidate) =>
+			candidate.persona === ORCHESTRATOR_PERSONA && candidate.sessionId !== session.sessionId,
+	)
+}
+
+/** The visible degradation line when a session has orchestrator candidates but none of them is live. */
+function noLiveOrchestratorLine(session: SessionState): string {
+	return degradedLine(COMMAND, `sin sesión orquestadora viva para ${session.persona} (${session.sessionId})`)
 }
 
 export interface SessionMonitorDeps {
@@ -287,6 +324,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				// An unreadable prompt store degrades through the delivery path; it never stops the progress report.
 			}
 
+			const own = ownSessionId(ctx as SessionContext)
+			const routingLive = liveRoutingIds(scan.sessions, own, nowMs, noticeRoot)
 			const liveIds = liveSessionIds(scan.sessions)
 			try {
 				pruneProgressRecords(progressRoot, liveIds)
@@ -298,7 +337,17 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 					// A closed/relaunched session in a worktree that already has a newer live session is a ghost.
 					if (!liveIds.has(session.sessionId)) continue
 					const delegation = delegationOf(session, delegations)
-					const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
+					let orchestratorSessionId = delegation?.orchestratorSessionId
+					if (orchestratorSessionId === undefined) {
+						orchestratorSessionId = orchestratorOf(scan.sessions, session, routingLive)
+						if (
+							orchestratorSessionId === undefined &&
+							session.persona !== ORCHESTRATOR_PERSONA &&
+							hasOrchestratorCandidate(scan.sessions, session)
+						) {
+							lines.push(noLiveOrchestratorLine(session))
+						}
+					}
 					if (orchestratorSessionId === undefined) continue
 					const recipient: Delegation = delegation === undefined ? { orchestratorSessionId } : { ...delegation, orchestratorSessionId }
 					const state = progressStateOf(session, recipient, { openPrompt: openPrompts.has(session.sessionId) })
@@ -307,7 +356,6 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
 			}
-			const own = ownSessionId(ctx as SessionContext)
 			await syncNotices(scan, delegations, tasks, nowMs, lines, own)
 
 			for (const failure of scan.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
@@ -328,18 +376,21 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	/** Renews the lease heartbeats this monitor owns and those of sessions that moved (S15). */
 	function touchObservedLeases(scan: SessionStateScan, own: string | undefined, nowMs: number, lines: string[]): void {
 		try {
+			const observedIds = new Set(scan.sessions.map((session) => session.sessionId))
+			if (own !== undefined) observedIds.add(own)
+			pruneExpiredSessionLeases(noticeRoot, observedIds, nowMs)
 			const leases = readSessionLeases(noticeRoot)
 			for (const session of scan.sessions) {
 				const id = session.sessionId
 				const lease = leases.get(id)
 				const previous = observedActivity.get(id)
 				const activityChanged = previous !== undefined && previous !== session.lastActivityMs
-				const expired = lease !== undefined && !isLeaseLive(lease, nowMs)
+				const stuck = session.phase === "idle" || session.phase === "stalled"
+				const fresh = nowMs - session.lastActivityMs <= leaseTtlMs
+				// An expired lease is never revived by observation alone (R1-002/R3-002): only its own monitor, a real
+				// activity change, or a first-time lease for a session that is fresh or needs a stuck notice renews it.
 				const shouldHeartbeat =
-					id === own ||
-					lease === undefined ||
-					activityChanged ||
-					(expired && session.lastActivityMs > lease.heartbeatAtMs)
+					id === own || activityChanged || (lease === undefined && (stuck || fresh))
 				if (shouldHeartbeat) {
 					heartbeatSessionLease(noticeRoot, id, nowMs, leaseTtlMs)
 					observedActivity.set(id, session.lastActivityMs)
@@ -365,11 +416,22 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		own?: string,
 	): Promise<void> {
 		touchObservedLeases(scan, own, nowMs, lines)
+		const routingLive = liveRoutingIds(scan.sessions, own, nowMs, noticeRoot)
 		const candidates: NoticeCandidate[] = []
 		for (const session of scan.sessions) {
 			if (session.phase !== "idle" && session.phase !== "stalled") continue
 			const delegation = delegationOf(session, delegations)
-			const orchestratorSessionId = delegation?.orchestratorSessionId ?? orchestratorOf(scan.sessions, session)
+			let orchestratorSessionId = delegation?.orchestratorSessionId
+			if (orchestratorSessionId === undefined) {
+				orchestratorSessionId = orchestratorOf(scan.sessions, session, routingLive)
+				if (
+					orchestratorSessionId === undefined &&
+					session.persona !== ORCHESTRATOR_PERSONA &&
+					hasOrchestratorCandidate(scan.sessions, session)
+				) {
+					lines.push(noLiveOrchestratorLine(session))
+				}
+			}
 			if (orchestratorSessionId === undefined) continue
 			const subdivide = subdivideRuleApplies(session, tasks, nowMs, subagentThresholdMs)
 			candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
@@ -409,6 +471,9 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	/** Records one delivery round and escalates any notice that exceeded its retry cap to the human (S19). */
 	function deliverPendingNotices(notices: IdleNoticeRecord[], ctx: SessionContext): IdleNoticeRecord[] {
 		const outcome = deliverNoticeRecords(noticeRoot, notices, now(), noticeMaxRetries)
+		for (const failure of outcome.failures) {
+			notify(ctx, degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`), "warning")
+		}
 		for (const record of outcome.deadLettered) {
 			notify(ctx, formatDeadLetterEscalation(record, COMMAND), "warning")
 		}
@@ -605,9 +670,11 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		if (delegation !== undefined) return delegation.orchestratorSessionId
 		if (ownId === undefined) return undefined
 		try {
-			const scan = reader.scan(sessionsRoot, { nowMs: now(), thresholdMs })
+			const nowMs = now()
+			const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
 			const self = scan.sessions.find((session) => session.sessionId === ownId)
-			return self === undefined ? undefined : orchestratorOf(scan.sessions, self)
+			if (self === undefined) return undefined
+			return orchestratorOf(scan.sessions, self, liveRoutingIds(scan.sessions, ownId, nowMs, noticeRoot))
 		} catch {
 			return undefined
 		}
