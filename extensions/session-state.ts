@@ -1,12 +1,14 @@
 /**
  * Session State extension
  *
- * `/session-state on` reports, in the footer status line and as a widget above the editor, what every **persona**
- * session of the local store is doing: its persona, its project, the worktree it runs in, the task it recorded, how
- * long it has been without activity, its phase — and, when it is waiting on a question, the question text with the
- * alternatives it offers, or the defect that makes it unanswerable. Only the sessions that chose a persona with the
- * `pi-session-personas-gs` package are reported (S14); with none of them the report is one neutral line.
- * `/session-state off` stops the timer and clears both lines.
+ * `/session-state on` reports, as hidden session context (`display: false`), what every **persona** session of the
+ * local store is doing: its persona, its project, the worktree it runs in, the task it recorded, how long it has
+ * been without activity, its phase — and, when it is waiting on a question, the question text with the
+ * alternatives it offers, or the defect that makes it unanswerable. Nothing is painted in the window: no status
+ * line and no widget carry the report, so the human's session keeps its screen and the orchestrator still receives
+ * the lines as context. Only the sessions that chose a persona with the `pi-session-personas-gs` package are
+ * reported (S14); with none of them the report is one neutral line. `/session-state off` stops the timer and leaves
+ * no line behind.
  *
  * ## Only persona sessions
  *
@@ -28,8 +30,8 @@
  *
  * ## What it answers: nothing
  *
- * The extension reads and renders; it never answers a question and never writes outside its own status and widget
- * state. The answer handle of an open ask list is a per-process registry (`lib/desktop-feed-answers.ts:12-14,34-42`
+ * The extension reads and reports; it never answers a question and never writes to the session store. The answer
+ * handle of an open ask list is a per-process registry (`lib/desktop-feed-answers.ts:12-14,34-42`
  * in Gentle Shell), so no extension can reach a question blocked in another session's process, and no tool injects
  * an answer into it: the available cross-session call is `orchestrator_send_message`
  * (`extensions/gentle-agents.ts:3367`), a notification, not an answer. The line therefore carries the question and
@@ -58,6 +60,9 @@ import { resolveSessionsRoot } from "./lib/sessions.ts"
 export const COMMAND = "session-state"
 export const INTERVAL_ENV = SESSION_STATE_INTERVAL_ENV
 export const STALL_ENV = SESSION_STATE_STALL_ENV
+export const MESSAGE_TYPE = "gs-monitor.session-state"
+/** First line of every hidden report, the same shape as the runtime notices. */
+export const HEADER = `[${COMMAND}]`
 
 export interface SessionStateDeps {
 	env?: MonitorEnv
@@ -76,6 +81,8 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 	const reader = createSessionStateReader()
 	const registry = deps.registry ?? monitorRegistry
 
+	// The last text delivered; a refresh that repeats it sends nothing.
+	let announced: string | undefined
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
 		intervalMs,
@@ -87,14 +94,31 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 				thresholdMs,
 				command: COMMAND,
 			}),
+		// The report is context for the orchestrator, never painted in the human's window.
+		deliver: (_ctx, lines) => {
+			const text = lines.join("\n")
+			if (text === announced) return
+			pi.sendMessage(
+				{ customType: MESSAGE_TYPE, content: `${HEADER}\n\n${text}`, display: false },
+				{ deliverAs: "steer" },
+			)
+			announced = text
+		},
 	})
 
 	// One code path per monitor: `/session-state` and `/gs-monitor` drive this same pair.
-	registry.register({ name: COMMAND, start: (ctx) => monitor.start(ctx), stop: () => monitor.stop() })
+	registry.register({
+		name: COMMAND,
+		start: (ctx) => monitor.start(ctx),
+		stop: () => {
+			announced = undefined
+			monitor.stop()
+		},
+	})
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Reporta el estado de las sesiones con persona del store (entrada pi-session-personas-gs.persona): proyecto, worktree, tarea, minutos sin avance, fase, y la pregunta pendiente con sus alternativas (o el defecto que la hace irresoluble). Uso: /session-state on|off.",
+			"Entrega como contexto oculto el estado de las sesiones con persona del store (entrada pi-session-personas-gs.persona): proyecto, worktree, tarea, minutos sin avance, fase, y la pregunta pendiente con sus alternativas (o el defecto que la hace irresoluble); no pinta nada en la ventana. Uso: /session-state on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
@@ -102,6 +126,7 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 				return
 			}
 			if (parsed.action === "on") {
+				announced = undefined
 				await registry.start(COMMAND, ctx)
 				ctx.ui.notify(
 					`session-state activado (umbral ${minutes(thresholdMs)}, refresco cada ${seconds(intervalMs)}).`,

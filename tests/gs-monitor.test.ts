@@ -282,7 +282,7 @@ test("the aggregator registers one command, keeps every alias, and registers the
 	}
 })
 
-test("`on` starts exactly the four monitors, each with its own timer, and each paints its own line", async () => {
+test("`on` starts exactly the four monitors, each with its own timer, and paints no report line in the window", async () => {
 	const store = makeStore()
 	try {
 		const harness = activate({ store })
@@ -290,7 +290,8 @@ test("`on` starts exactly the four monitors, each with its own timer, and each p
 
 		assert.equal(harness.timers.live().length, 4)
 		// S21: `session-monitor` paints nothing until a prompt is pending or a read fails.
-		assert.notEqual(harness.ui.lastStatus("session-state"), undefined, "session-state must show its own line")
+		assert.equal(harness.ui.lastStatus("session-monitor"), undefined)
+		assert.equal(harness.ui.lastWidget("session-monitor"), undefined)
 		// S13: `subagent-watch` delivers hidden context and paints no line at all.
 		assert.equal(harness.ui.lastStatus("subagent-watch"), undefined)
 		assert.equal(harness.ui.lastWidget("subagent-watch"), undefined)
@@ -304,11 +305,16 @@ test("`on` starts exactly the four monitors, each with its own timer, and each p
 		const prMessages = harness.pi.messages.filter((entry) => entry.message.customType === "gs-monitor.pr-monitor")
 		assert.equal(prMessages.length, 1)
 		assert.match(prMessages[0]?.message.content ?? "", /^\[pr-monitor\]\n\npr-monitor · /)
-		assert.equal(harness.ui.lastStatus("session-monitor"), undefined)
-		assert.equal(harness.ui.lastWidget("session-monitor"), undefined)
+		// `session-state` delivers its report as hidden context: no status line, no widget, no persona block on screen.
+		assert.equal(harness.ui.lastStatus("session-state"), undefined)
+		assert.equal(harness.ui.lastWidget("session-state"), undefined)
+		for (const key of KEYS) assert.deepEqual(harness.ui.painted(key), [], `${key} must paint nothing`)
+		const stateMessages = harness.pi.messages.filter((entry) => entry.message.customType === "gs-monitor.session-state")
+		assert.equal(stateMessages.length, 1)
+		assert.equal(stateMessages[0]?.message.display, false)
+		assert.match(stateMessages[0]?.message.content ?? "", /^\[session-state\]\n\nsession-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0\npersona ada · /)
 		assert.equal(harness.ui.notices.at(-1)?.message, "gs-monitor activado: 4 de 4 monitores.")
 		assert.equal(harness.ui.notices.at(-1)?.level, "info")
-		assert.equal(harness.ui.lastStatus("session-state"), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
 	} finally {
 		cleanup(store)
 	}

@@ -2757,3 +2757,48 @@ test("expired leases of sessions no longer observed are pruned from the lease st
 		rmSync(store.base, { recursive: true, force: true })
 	}
 })
+
+test("a dead-letter escalation stays a single visible line even when record fields carry line breaks", async () => {
+	const idle = await import("../extensions/lib/idle-notice.ts")
+	const pr = await import("../extensions/lib/pr-notice.ts")
+	const noticeLine = idle.formatDeadLetterEscalation(
+		{
+			sessionId: "sesión\nsegunda",
+			persona: "polar\ninyectada",
+			project: "proyecto\nlinea",
+			tab: "/tmp/wt\nlinea",
+			cwd: "/tmp/cwd",
+			minutes: 8,
+			phase: "idle",
+			lastStep: "edit",
+			branch: "main",
+			lastCommit: "abc123",
+			lastAssistant: "texto\nlargo",
+			evidence: { attempts: 3 },
+		} as never,
+		"session-monitor",
+	)
+	assert.equal(noticeLine.includes("\n"), false, `idle escalation has a line break: ${JSON.stringify(noticeLine)}`)
+	assert.match(noticeLine, /polar/)
+
+	const prLine = pr.formatPrDeadLetterEscalation(
+		{
+			pr: 7,
+			title: "Título\nsegunda",
+			repo: "repo\nlinea",
+			evidence: {
+				attempts: 3,
+				branch: "main\nlinea",
+				head: "abc123",
+				checks: "falla",
+				changedLines: 10,
+				reviewRequested: false,
+				conflict: false,
+				reason: "paso 1 · actuar",
+			},
+		} as never,
+		"pr-monitor",
+	)
+	assert.equal(prLine.includes("\n"), false, `PR escalation has a line break: ${JSON.stringify(prLine)}`)
+	assert.match(prLine, /PR #7/)
+})
