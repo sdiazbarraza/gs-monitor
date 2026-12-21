@@ -785,7 +785,10 @@ export function formatPrDeadLetterEscalation(record: DeadLetteredPrNoticeRecord,
 		`${command} · aviso de PR en dead-letter: PR #${record.pr} · ${record.title} · ${record.repo}`,
 		`escalado al humano tras ${evidence.attempts} intentos sin ack`,
 		`evidencia: rama ${evidence.branch} · head ${evidence.head} · checks ${evidence.checks} · líneas cambiadas ${evidence.changedLines} · revisión pedida ${evidence.reviewRequested ? "sí" : "no"} · conflicto ${evidence.conflict ? "sí" : "no"} · rúbrica ${evidence.reason}`,
-	].join(" · ")
+	]
+		.join(" · ")
+		.replace(/\s*\r?\n\s*/g, " ")
+		.trim()
 }
 
 interface StoredPrRead {

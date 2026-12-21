@@ -2,9 +2,11 @@
  * gs-monitor extension
  *
  * `/gs-monitor on` is the one command that turns on the whole package: `session-monitor`, `pr-monitor`,
- * `subagent-watch` and `session-state`, each with its own timer, its own status line and its own widget.
- * `/gs-monitor off` turns them all off, cancels their timers and clears their lines. Any other argument prints the
- * same one-line usage and changes nothing.
+ * `subagent-watch` and `session-state`, each with its own timer. No monitor paints its report in the session's
+ * window: `session-monitor`, `subagent-watch` and `session-state` deliver it as hidden context (`display: false`),
+ * `pr-monitor` keeps its headed session message, and only a one-line dead-letter escalation is raised visibly when
+ * the retry cap is reached. `/gs-monitor off` turns them all off, cancels their timers and clears what any monitor
+ * painted. Any other argument prints the same one-line usage and changes nothing.
  *
  * It is an aggregator, not a replacement: every monitor keeps its own command (`/session-monitor`, `/pr-monitor`,
  * `/subagent-watch`, `/session-state`) as an alias, and both entry points drive the same named start/stop pair from

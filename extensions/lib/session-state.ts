@@ -288,10 +288,10 @@ export function scanSessionStates(root: string, options: SessionStateOptions = {
 }
 
 /**
- * The status line plus one line per persona session, with the question and the alternatives of a pending one and the
- * defect of one that cannot be answered. With no persona session at all the whole report is one neutral line saying
- * so — never an empty widget, never a degraded line. Failures are appended as their own "no disponible" lines, so a
- * broken folder never hides the readable sessions.
+ * The report: a header plus one line per persona session, with the question and the alternatives of a pending one and
+ * the defect of one that cannot be answered. With no persona session at all the whole report is one neutral line
+ * saying so — never an empty report, never a degraded line. Failures are appended as their own "no disponible" lines,
+ * so a broken folder never hides the readable sessions.
  */
 export function formatSessionStateLines(
 	scan: SessionStateScan,

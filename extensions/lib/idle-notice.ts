@@ -1053,11 +1053,13 @@ export function formatDeadLetterEscalation(record: DeadLetteredNoticeRecord, com
 	const lastCommit = boundedLine(record.lastCommit, NOTICE_COMMIT_MAX) ?? "no disponible"
 	const lastStep = boundedLine(record.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
 	const lastAssistant = boundedLine(record.lastAssistant, NOTICE_TEXT_MAX) ?? "no disponible"
-	return [
-		`${command} · aviso en dead-letter: ${record.persona} · ${record.project} · sesión ${record.sessionId}`,
-		`escalado al humano tras ${record.evidence.attempts} intentos sin ack`,
-		`evidencia: ${record.minutes} min sin avance · ${record.phase} · issue ${issue} · rama ${branch} · último commit ${lastCommit} · último paso ${lastStep} · tab/worktree ${record.tab} · último texto: ${lastAssistant}`,
-	].join(" · ")
+	return singleLine(
+		[
+			`${command} · aviso en dead-letter: ${record.persona} · ${record.project} · sesión ${record.sessionId}`,
+			`escalado al humano tras ${record.evidence.attempts} intentos sin ack`,
+			`evidencia: ${record.minutes} min sin avance · ${record.phase} · issue ${issue} · rama ${branch} · último commit ${lastCommit} · último paso ${lastStep} · tab/worktree ${record.tab} · último texto: ${lastAssistant}`,
+		].join(" · "),
+	)
 }
 
 /** The exact required action repeated to the orchestrator while any notice is pending. */
@@ -1385,6 +1387,11 @@ const TOKEN_PATTERNS: RegExp[] = [
 	/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
 	/\b(?:token|password|passwd|secret|api[_-]?key|authorization)\s*[:=]\s*\S+/gi,
 ]
+
+/** Collapses any remaining line break so a visible escalation is always exactly one physical line. */
+function singleLine(text: string): string {
+	return text.replace(/\s*\r?\n\s*/g, " ").trim()
+}
 
 function boundedLine(value: string | undefined, max: number): string | undefined {
 	if (value === undefined) return undefined

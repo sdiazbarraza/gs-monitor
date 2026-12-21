@@ -10,6 +10,8 @@ import type { MonitorTimers } from "../extensions/lib/monitor.ts"
 const NOW = new Date(2026, 11, 11, 15, 0, 30).getTime()
 const MIN = 60_000
 const KEY = "session-state"
+const MESSAGE_TYPE = "gs-monitor.session-state"
+const HEADER = "[session-state]"
 /** Resolved from this file, so the manifest check never depends on the working directory. */
 const PACKAGE_JSON = new URL("../package.json", import.meta.url)
 const ALFA = "--home-dona-Proyectos-alfa--"
@@ -103,11 +105,17 @@ interface RegisteredCommand {
 	handler(args: string, ctx: unknown): Promise<void> | void
 }
 
-/** The stub Pi API: commands, events and the UI. It has no tool surface at all. */
+interface SentMessage {
+	message: { customType?: string; content?: string; display?: boolean; details?: unknown }
+	options?: unknown
+}
+
+/** The stub Pi API: commands, events, the UI and the local hidden-context injection. It has no tool surface. */
 function makePi() {
 	const commands = new Map<string, RegisteredCommand>()
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>()
 	const used: string[] = []
+	const sent: SentMessage[] = []
 	const api = {
 		registerCommand(name: string, options: RegisteredCommand) {
 			used.push(`registerCommand:${name}`)
@@ -119,11 +127,15 @@ function makePi() {
 			registered.push(handler)
 			handlers.set(event, registered)
 		},
+		sendMessage(message: SentMessage["message"], options?: unknown) {
+			sent.push({ message, options })
+		},
 	}
 	return {
 		api,
 		commands,
 		used,
+		sent,
 		async run(name: string, args: string, ctx: unknown) {
 			const command = commands.get(name)
 			assert.ok(command, `${name} was not registered`)
@@ -133,6 +145,10 @@ function makePi() {
 			for (const handler of handlers.get(event) ?? []) await handler({ reason: "quit" }, ctx)
 		},
 	}
+}
+
+function bodyOf(message: SentMessage["message"] | undefined): string[] {
+	return String(message?.content ?? "").split("\n")
 }
 
 /** A context that points at one project folder; the monitor must never scope itself to it. */
@@ -233,7 +249,7 @@ test("the extension registers one command and no tool surface", () => {
 	assert.deepEqual(pi.used, [`registerCommand:${KEY}`, "on:session_shutdown"])
 })
 
-test("`on` renders every session of every project of the store, ignoring the current project folder", async () => {
+test("`on` delivers every session of every project as hidden context, ignoring the current project folder and painting nothing", async () => {
 	const store = makeStore()
 	try {
 		store.write({ slug: ALFA, cwd: "/home/dona/Proyectos/alfa", ageMs: 2 * MIN, persona: "ada", entries: [userMessage("tarea alfa")] })
@@ -245,12 +261,18 @@ test("`on` renders every session of every project of the store, ignoring the cur
 		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
 
-		assert.equal(ui.lastStatus(KEY), "session-state · 2 sesiones · pendientes 0 · defectos 0 · detenidas 1")
-		const widget = ui.lastWidget(KEY)
-		assert.ok(widget)
-		assert.equal(widget.length, 2)
-		assert.match(widget[0], /^persona bob · home-dona-Proyectos-beta · tarea beta · en idle · 9 min sin avance · cwd \/home\/dona\/Proyectos\/beta$/)
-		assert.match(widget[1], /^persona ada · home-dona-Proyectos-alfa · tarea alfa · avanzando · 2 min sin avance · cwd \/home\/dona\/Proyectos\/alfa$/)
+		// Nothing is painted in the window: no status line, no widget, and no report lines anywhere in the UI.
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		const sent = pi.sent.at(-1)?.message
+		assert.equal(sent?.customType, MESSAGE_TYPE)
+		assert.equal(sent?.display, false)
+		assert.equal(bodyOf(sent)[0], HEADER)
+		const lines = bodyOf(sent).slice(2)
+		assert.equal(lines[0], "session-state · 2 sesiones · pendientes 0 · defectos 0 · detenidas 1")
+		assert.equal(lines.length, 3)
+		assert.match(lines[1], /^persona bob · home-dona-Proyectos-beta · tarea beta · en idle · 9 min sin avance · cwd \/home\/dona\/Proyectos\/beta$/)
+		assert.match(lines[2], /^persona ada · home-dona-Proyectos-alfa · tarea alfa · avanzando · 2 min sin avance · cwd \/home\/dona\/Proyectos\/alfa$/)
 		assert.equal(ui.notices.at(-1)?.message, "session-state activado (umbral 5 min, refresco cada 30 s).")
 	} finally {
 		cleanup(store)
@@ -277,8 +299,12 @@ test("the interval and the stall threshold come from the environment, in the mon
 
 		assert.equal(timers.list[0].ms, 5000)
 		assert.equal(timers.list[0].unrefed, true)
-		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 1")
-		assert.match(ui.lastWidget(KEY)?.[0] ?? "", /· en idle · 2 min sin avance ·/)
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		const plain = pi.sent.at(-1)?.message
+		assert.equal(plain?.display, false)
+		assert.equal(bodyOf(plain)[2], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 1")
+		assert.match(bodyOf(plain)[3] ?? "", /· en idle · 2 min sin avance ·/)
 		assert.equal(ui.notices.at(-1)?.message, "session-state activado (umbral 1 min, refresco cada 5 s).")
 	} finally {
 		cleanup(store)
@@ -294,22 +320,26 @@ test("the timer surfaces a question that appears after activation, with its alte
 		const pi = makePi()
 		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
-		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
+		assert.equal(bodyOf(pi.sent.at(-1)?.message)[2], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
 
 		writeFileSync(path, `${readFileSync(path, "utf8").trimEnd()}\n${JSON.stringify({ ...(pendingChoice("call_1") as Record<string, unknown>), id: "e9", parentId: "e2" })}\n`)
 		const date = new Date(NOW - 8 * MIN)
 		utimesSync(path, date, date)
 		await timers.tick()
 
-		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
-		assert.match(ui.lastWidget(KEY)?.[0] ?? "", /· pendiente · 8 min sin avance ·/)
-		assert.match(ui.lastWidget(KEY)?.[1] ?? "", /^⇒ pregunta de 01a27171-0000-7000-8000-0000000000aa \(ask_user_choice\): ¿Aplico el cambio\? · alternativas: 1 Aplicar · 2 Cancelar$/)
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		const updated = pi.sent.at(-1)?.message
+		assert.equal(updated?.display, false)
+		assert.equal(bodyOf(updated)[2], "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
+		assert.match(bodyOf(updated)[3] ?? "", /· pendiente · 8 min sin avance ·/)
+		assert.match(bodyOf(updated)[4] ?? "", /^⇒ pregunta de 01a27171-0000-7000-8000-0000000000aa \(ask_user_choice\): ¿Aplico el cambio\? · alternativas: 1 Aplicar · 2 Cancelar$/)
 	} finally {
 		cleanup(store)
 	}
 })
 
-test("`off` clears both lines and leaves no live timer", async () => {
+test("`off` leaves no live timer and nothing painted in the window", async () => {
 	const store = makeStore()
 	try {
 		store.write({ slug: ALFA, ageMs: 9 * MIN })
@@ -321,8 +351,8 @@ test("`off` clears both lines and leaves no live timer", async () => {
 		await pi.run(KEY, "off", makeContext(ui))
 
 		assert.equal(timers.live().length, 0)
-		assert.equal(ui.lastStatus(KEY), undefined)
-		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
 		assert.equal(ui.notices.at(-1)?.message, "session-state desactivado.")
 	} finally {
 		cleanup(store)
@@ -339,6 +369,7 @@ test("no argument and an unknown argument print the usage and change nothing", a
 
 		await pi.run(KEY, "", makeContext(ui))
 		assert.equal(ui.statuses.length, 0)
+		assert.equal(pi.sent.length, 0)
 		assert.equal(timers.list.length, 0)
 		assert.equal(ui.notices.at(-1)?.message, 'Uso: /session-state on|off — "on" activa el monitor y "off" lo desactiva.')
 		assert.equal(ui.notices.at(-1)?.level, "warning")
@@ -364,8 +395,11 @@ test("a missing store degrades to one line with its cause and recovers on the ne
 		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
 
-		assert.equal(ui.lastStatus(KEY), `session-state · no disponible: ENOENT: no such file or directory, scandir '${root}'`)
-		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		const degraded = pi.sent.at(-1)?.message
+		assert.equal(degraded?.display, false)
+		assert.equal(bodyOf(degraded)[2], `session-state · no disponible: ENOENT: no such file or directory, scandir '${root}'`)
 		assert.equal(timers.live().length, 1, "the monitor stays active after a degraded refresh")
 
 		mkdirSync(join(root, ALFA), { recursive: true })
@@ -378,14 +412,18 @@ test("a missing store degrades to one line with its cause and recovers on the ne
 		utimesSync(path, date, date)
 		await timers.tick()
 
-		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 1")
-		assert.match(ui.lastWidget(KEY)?.[0] ?? "", /recuperada/)
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		const recovered = pi.sent.at(-1)?.message
+		assert.equal(recovered?.display, false)
+		assert.equal(bodyOf(recovered)[2], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 1")
+		assert.match(bodyOf(recovered)[3] ?? "", /recuperada/)
 	} finally {
 		cleanup(store)
 	}
 })
 
-test("`session_shutdown` stops the timer and clears the lines", async () => {
+test("`session_shutdown` stops the timer and paints nothing", async () => {
 	const store = makeStore()
 	try {
 		store.write({ slug: ALFA, ageMs: 9 * MIN })
@@ -397,8 +435,8 @@ test("`session_shutdown` stops the timer and clears the lines", async () => {
 		await pi.emit("session_shutdown", makeContext(ui))
 
 		assert.equal(timers.live().length, 0)
-		assert.equal(ui.lastStatus(KEY), undefined)
-		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
 	} finally {
 		cleanup(store)
 	}
@@ -418,13 +456,16 @@ test("a full watch cycle leaves every session file byte for byte unchanged", asy
 		await timers.tick()
 
 		assert.deepEqual({ text: readFileSync(path, "utf8"), mtimeMs: statSync(path).mtimeMs }, before)
-		assert.equal(ui.lastStatus(KEY), "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		assert.equal(pi.sent.length, 1, "an unchanged report is not delivered again")
+		assert.equal(bodyOf(pi.sent.at(-1)?.message)[2], "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
 	} finally {
 		cleanup(store)
 	}
 })
 
-test("a store with no persona session renders one neutral line and no widget at all", async () => {
+test("a store with no persona session delivers one neutral hidden line and paints nothing", async () => {
 	const store = makeStore()
 	try {
 		store.write({ slug: ALFA, ageMs: 3 * MIN, entries: [userMessage("sin persona")] })
@@ -436,12 +477,15 @@ test("a store with no persona session renders one neutral line and no widget at 
 		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
 		await pi.run(KEY, "on", makeContext(ui))
 
+		assert.equal(ui.statuses.length, 0)
+		assert.equal(ui.widgets.length, 0)
+		const message = pi.sent.at(-1)?.message
+		assert.equal(message?.display, false)
 		assert.equal(
-			ui.lastStatus(KEY),
+			bodyOf(message)[2],
 			"session-state · sin sesiones con persona · ninguna sesión del store tiene la entrada pi-session-personas-gs.persona",
 		)
-		// A single line is the status line; the widget is cleared, never rendered as an empty list.
-		assert.equal(ui.lastWidget(KEY), undefined)
+		assert.equal(bodyOf(message).length, 3)
 	} finally {
 		cleanup(store)
 	}
