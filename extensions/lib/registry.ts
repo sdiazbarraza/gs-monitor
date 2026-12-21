@@ -9,6 +9,11 @@
  *
  * `startAll` is the aggregator's entry: one monitor that cannot start — an unreadable store, a timer that refuses —
  * is reported on its own status line as `no disponible` with the cause, and the remaining monitors still start.
+ *
+ * Pi loads each extension file with its own module loader instance, so `registry.ts` is evaluated once per entry point
+ * (and `gs-monitor.ts` cannot see the pairs registered by `session-monitor.ts` if the map is a module local). The
+ * registry therefore lives on `globalThis` under one process-wide symbol key: every copy of this module, and every
+ * `/reload`, drives the same pairs.
  */
 
 import { degradedLine, errorCause, type MonitorContext } from "./monitor.ts"
@@ -92,5 +97,16 @@ export function createMonitorRegistry(): MonitorRegistry {
 	}
 }
 
-/** The registry every entry point of the package shares by default. */
-export const monitorRegistry: MonitorRegistry = createMonitorRegistry()
+const REGISTRY_KEY = Symbol.for("gs-monitor.monitor-registry/v1")
+
+/** The registry every entry point of the package shares by default, across isolated module evaluations. */
+export const monitorRegistry: MonitorRegistry = sharedMonitorRegistry()
+
+function sharedMonitorRegistry(): MonitorRegistry {
+	const host = globalThis as typeof globalThis & { [key: symbol]: MonitorRegistry | undefined }
+	const existing = host[REGISTRY_KEY]
+	if (existing !== undefined) return existing
+	const created = createMonitorRegistry()
+	host[REGISTRY_KEY] = created
+	return created
+}

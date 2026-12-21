@@ -5,7 +5,8 @@
  * schedules the same refresh every `intervalMs` with a timer that is `unref()`d so the monitor never
  * keeps the process alive. `stop()` cancels the timer and clears the status and widget lines. Any
  * failure of the refresh becomes a single "no disponible" line: the monitor stays active and the
- * session is never broken.
+ * session is never broken. A monitor given `deliver` hands every result to the session as a message
+ * instead of painting the status and widget lines, so nothing stays on screen.
  */
 
 export interface MonitorUI {
@@ -54,6 +55,11 @@ export interface MonitorOptions<Ctx extends MonitorContext> {
 	 * content is conditional (a pending-prompt mark or a degradation line) and that must not invent a line.
 	 */
 	emptyMode?: "degrade" | "clear"
+	/**
+	 * When given, every refresh hands its lines here instead of painting the status and widget lines: the monitor
+	 * announces through the session's messages and leaves no line on screen.
+	 */
+	deliver?(ctx: Ctx, lines: string[]): void
 }
 
 export interface Monitor<Ctx extends MonitorContext> {
@@ -89,6 +95,22 @@ export function degradedLine(key: string, cause: string): string {
 	return `${key} · no disponible: ${firstLine(cause) || "causa desconocida"}`
 }
 
+/**
+ * The bracketed header a delivered monitor message starts with: `[session-<persona>]` for a session carrying a
+ * persona, and `[session-<id corto>]` when it carries none. The body follows after one blank line, the same shape as
+ * the runtime notices.
+ */
+export function sessionHeader(persona: string | undefined, sessionId: string): string {
+	const named = persona === undefined ? "" : firstLine(persona)
+	const name = named.length > 0 ? named : sessionId.slice(0, 8)
+	return `[session-${name}]`
+}
+
+/** One monitor message: the session header, a blank line, and the body. */
+export function sessionMessage(persona: string | undefined, sessionId: string, body: string): string {
+	return `${sessionHeader(persona, sessionId)}\n\n${body}`
+}
+
 export function createMonitor<Ctx extends MonitorContext>(options: MonitorOptions<Ctx>): Monitor<Ctx> {
 	const timers = options.timers ?? nodeTimers
 	let current: Ctx | undefined
@@ -98,6 +120,15 @@ export function createMonitor<Ctx extends MonitorContext>(options: MonitorOption
 	let refreshing = false
 
 	function render(ctx: Ctx, lines: string[]): void {
+		if (options.deliver !== undefined) {
+			const announced = lines.length > 0 ? lines : [degradedLine(options.key, "sin datos")]
+			try {
+				options.deliver(ctx, announced)
+			} catch {
+				// Same reason as below: an announcement must never throw into the session.
+			}
+			return
+		}
 		if (lines.length === 0 && options.emptyMode === "clear") {
 			try {
 				ctx.ui.setStatus(options.key, undefined)
@@ -161,7 +192,7 @@ export function createMonitor<Ctx extends MonitorContext>(options: MonitorOption
 		}
 		const ui = lastUI
 		lastUI = undefined
-		if (ui === undefined) return
+		if (ui === undefined || options.deliver !== undefined) return
 		try {
 			ui.setStatus(options.key, undefined)
 			ui.setWidget(options.key, undefined)

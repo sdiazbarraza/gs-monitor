@@ -25,7 +25,7 @@
   "scripts": {
     "test": "node --test tests/"
   },
-  "description": "Pi package with two independent gentle-shell monitors: /session-monitor on counts the Pi sessions with recent activity (project and last-activity time) and /pr-monitor on lists the open pull requests of the current directory's repository with their check state. Both poll in the background, degrade to a one-line status with the cause, and never persist their activation.",
+  "description": "Pi package with two independent gentle-shell monitors: /session-monitor on counts the Pi sessions with recent activity (project and last-activity time) and /pr-monitor on announces the open pull requests of the current directory's repository with their check state as a session message headed [pr-monitor]. Both poll in the background, degrade to a message or line with the cause, and never persist their activation.",
   "author": "Sebastián Díaz (https://github.com/sdiazbarraza)",
   "license": "MIT",
   "engines": {
