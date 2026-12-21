@@ -36,10 +36,11 @@
  * state change is one write, and the orchestrator's monitor delivers each signature once per activation.
  */
 
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import type { MonitorEnv } from "./env.ts"
-import { firstLine } from "./monitor.ts"
+import { firstLine, sessionMessage } from "./monitor.ts"
+import { isRddConsent } from "./prompt-watch.ts"
 import type { SessionPhase, SessionState } from "./session-state.ts"
 import { resolveSessionsRoot } from "./sessions.ts"
 import type { SubagentTask } from "./subagent-tasks.ts"
@@ -61,7 +62,8 @@ const RECORD_SUFFIX = ".json"
 /** What the task store says about the orchestrator of one child session. */
 export interface Delegation {
 	orchestratorSessionId: string
-	task: SubagentTask
+	/** The subagent task record, when the session was delegated through the task store; sessions opened from a tab have none. */
+	task?: SubagentTask
 }
 
 /** The state a record reports: exactly the fields S8/S13/S14 own, plus the decision flag of S22. */
@@ -75,7 +77,7 @@ export interface ProgressState {
 	minutes: number
 	cwd: string
 	worktree: string | undefined
-	/** S22: the session is blocked on a decision (a pending question, or a question that cannot be answered). */
+	/** S22: the session is blocked on a decision (a question, or any open blocking prompt). */
 	waiting: boolean
 	/** Stable identity of the state: the delivery key. */
 	signature: string
@@ -147,11 +149,21 @@ export function delegationOf(session: SessionState, index: Map<string, Delegatio
  * The report of one session: the S8/S13/S14 fields, the last observed step and the decision flag of S22, and the
  * signature a delivery is deduplicated by.
  */
-export function progressStateOf(session: SessionState, delegation: Delegation | undefined): ProgressState {
+export function progressStateOf(
+	session: SessionState,
+	delegation: Delegation | undefined,
+	options: { openPrompt?: boolean } = {},
+): ProgressState {
 	// The open call is where the session is now; an answered one is the step it came from; the task record is the
 	// fallback the store keeps when the session file records no call at all.
-	const lastStep = session.openTool ?? session.lastStep ?? delegation?.task.lastStep
-	const waiting = session.phase === "pending" || session.phase === "defect"
+	const lastStep = session.openTool ?? session.lastStep ?? delegation?.task?.lastStep
+	// A question, a human-only consent select (gentle_review) or any other open blocking prompt leaves the session
+	// waiting for a decision; the monitor reports that and never answers it on its own.
+	const waiting =
+		session.phase === "pending" ||
+		session.phase === "defect" ||
+		isRddConsent({ openTool: session.openTool }) ||
+		options.openPrompt === true
 	const state: ProgressState = {
 		sessionId: session.sessionId,
 		persona: session.persona,
@@ -205,6 +217,43 @@ export function publishProgressRecord(root: string, record: ProgressRecord): boo
 	return true
 }
 
+/** Removes the progress record of one session; a record that is already gone is not a failure. */
+export function clearProgressRecord(root: string, sessionId: string): void {
+	try {
+		unlinkSync(recordPath(root, sessionId))
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+		throw error
+	}
+}
+
+/**
+ * Removes the progress records whose session is no longer live (a closed or superseded session in a worktree that
+ * already has a newer live session). Unreadable files are left for the reader to report; returns how many went.
+ */
+export function pruneProgressRecords(root: string, liveSessionIds: ReadonlySet<string>): number {
+	let names: string[]
+	try {
+		names = readdirSync(root)
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0
+		throw error
+	}
+	let removed = 0
+	for (const name of names.filter((entry) => entry.endsWith(RECORD_SUFFIX)).sort()) {
+		const file = join(root, name)
+		const record = readRecord(file)
+		if (record === undefined || liveSessionIds.has(record.sessionId)) continue
+		try {
+			unlinkSync(file)
+			removed += 1
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+		}
+	}
+	return removed
+}
+
 /** Every record in the store. A missing directory means nothing was published yet, which is not a failure. */
 export function readProgressRecords(root: string): ProgressRecordScan {
 	const failures: ProgressRecordFailure[] = []
@@ -243,15 +292,35 @@ export function recordsFor(scan: ProgressRecordScan, orchestratorSessionId: stri
  */
 export function formatProgressMessage(record: ProgressRecord, command = "session-monitor"): string {
 	const worktree = record.worktree === undefined ? "" : ` · worktree ${record.worktree}`
-	return [
+	const body = [
 		`${command} · avance de ${record.persona} · ${record.project} · tarea «${record.task}»`,
+		`evento: ${progressEvent(record.phase)}`,
 		`último paso: ${record.lastStep}`,
 		`espera decisión: ${record.waiting ? "sí" : "no"}`,
 		`${phaseLabel(record.phase)}`,
 		`${record.minutes} min sin avance`,
+		...(asksInterrupt(record) ? ["pedido al orquestador: ¿interrumpir la sesión? sí o no"] : []),
 		`cwd ${record.cwd}${worktree}`,
 		`sesión ${record.sessionId}`,
 	].join(" · ")
+	return sessionMessage(record.persona, record.sessionId, body)
+}
+
+/**
+ * Past the stall threshold a stopped session is never dropped: its report asks the orchestrator whether to interrupt
+ * it. The monitor never closes, kills or respawns the session; the orchestrator takes that decision.
+ */
+function asksInterrupt(record: Pick<ProgressState, "phase" | "waiting">): boolean {
+	return (record.phase === "idle" || record.phase === "stalled") && !record.waiting
+}
+
+/**
+ * What the orchestrator has to act on: `bloqueada` when the session waits for a decision it cannot take, `detenida`
+ * when it stopped working (its turn closed or it is stuck inside a call) and `avanzando` while it still works.
+ */
+export function progressEvent(phase: SessionPhase): "bloqueada" | "detenida" | "avanzando" {
+	if (phase === "pending" || phase === "defect") return "bloqueada"
+	return phase === "advancing" ? "avanzando" : "detenida"
 }
 
 /** The phase, in the same words `session-state` uses so the orchestrator reads one vocabulary. */

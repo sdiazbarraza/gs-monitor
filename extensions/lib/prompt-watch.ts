@@ -41,7 +41,7 @@ import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { MonitorEnv } from "./env.ts"
-import { firstLine } from "./monitor.ts"
+import { firstLine, sessionMessage } from "./monitor.ts"
 import { resolveSessionsRoot } from "./sessions.ts"
 
 /** Record schema of one announcement, so a reader can tell its own records from anything else in the directory. */
@@ -399,11 +399,14 @@ export function promptRecordsFor(
  */
 export function formatPromptMessage(announcement: PromptAnnouncement, command = "session-monitor"): string {
 	const head = `${command} · prompt de ${announcement.sessionId} (${announcement.kind}): ${announcement.title}`
-	if (announcement.humanOnly) return `${head} · ${humanOnlyReason()}`
-	if (announcement.alternatives.length === 0) return `${head} · sin alternativas legibles: no se contesta`
-	// The orchestrator decides whether the answer is its own or the human's (S11), so it reads the alternatives as
-	// they arrived: label and the description that explains it.
-	return `${head} · ${alternativesText(announcement.alternatives, { descriptions: true })}`
+	const body = announcement.humanOnly
+		? `${head} · ${humanOnlyReason()}`
+		: announcement.alternatives.length === 0
+			? `${head} · sin alternativas legibles: no se contesta`
+			: // The orchestrator decides whether the answer is its own or the human's (S11), so it reads the alternatives as
+				// they arrived: label and the description that explains it.
+				`${head} · ${alternativesText(announcement.alternatives, { descriptions: true })}`
+	return sessionMessage(announcement.persona, announcement.sessionId, body)
 }
 
 /**
