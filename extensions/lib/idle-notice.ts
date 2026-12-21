@@ -316,12 +316,10 @@ export async function syncNoticeRecords(
 ): Promise<NoticeSyncResult> {
 	const writer = acquireMonitorNoticeWriter(root, nowMs)
 	if (writer === undefined) {
+		// Another monitor owns the store: healthy contention, not a degradation. Skip the writes and keep the
+		// records already stored; the owner reconciles on its next cycle (S16).
 		const current = readNoticeRecords(root)
-		return {
-			records: current.records,
-			failures: [...current.failures, { scope: ".writer.json", cause: "otro escritor mantiene el almacén de avisos" }],
-			cleared: 0,
-		}
+		return { records: current.records, failures: current.failures, cleared: 0 }
 	}
 	const store = readStoredRecords(root, { writer, nowMs })
 	const failures = [...store.failures]
@@ -333,7 +331,8 @@ export async function syncNoticeRecords(
 			.filter((record) => record.status === "resolved" || record.status === "dead-letter")
 			.map((record) => record.sessionId),
 	)
-	const live = liveSessionIdsWithLeases(sessions, readSessionLeases(root), nowMs)
+	const leases = readSessionLeases(root)
+	const live = liveSessionIdsWithLeases(sessions, leases, nowMs)
 	const sessionById = new Map(sessions.map((session) => [session.sessionId, session]))
 	const desired = new Map<string, NoticeCandidate>()
 	for (const candidate of candidates) {
@@ -358,9 +357,15 @@ export async function syncNoticeRecords(
 			keepPending.add(record.sessionId)
 			continue
 		}
-		if (session === undefined && record.sessionFile !== undefined && existsSync(record.sessionFile)) {
-			// The session file is still there: a failed scan read is not a disappearance (R4-ghostclose).
-			keepPending.add(record.sessionId)
+		if (session === undefined) {
+			// A failed scan read is not a disappearance (R4-ghostclose): the session file still being there, or its
+			// lease still being live, keeps the notice pending until the session really goes away.
+			const filePresent = record.sessionFile !== undefined && existsSync(record.sessionFile)
+			const leaseLive = isLeaseLive(leases.get(record.sessionId), nowMs)
+			if (filePresent || leaseLive) {
+				keepPending.add(record.sessionId)
+				continue
+			}
 		}
 	}
 	const existingById = new Map(pending.map((record) => [record.sessionId, record]))
@@ -369,11 +374,18 @@ export async function syncNoticeRecords(
 	for (const record of pending) {
 		if (desired.has(record.sessionId) || keepPending.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
+		const successorLive = session !== undefined && hasLiveSuccessor(session, sessions, live)
 		try {
 			const closed = closeNoticeRecord(
 				root,
 				record,
-				autoResolvedClosure(record, session, session !== undefined && live.has(session.sessionId), nowMs),
+				autoResolvedClosure(
+					record,
+					session,
+					session !== undefined && live.has(session.sessionId),
+					successorLive,
+					nowMs,
+				),
 				{ expectedRevision: record.revision, writer, nowMs },
 			)
 			if (closed) cleared += 1
@@ -600,6 +612,16 @@ interface CachedNoticeLog {
 
 /** Parsed logs kept in memory and validated by stat, so a turn reads each changed log once, not once per notice. */
 const NOTICE_LOG_CACHE = new Map<string, CachedNoticeLog>()
+/** Bound of the in-memory log cache so a long-lived process cannot grow with every session ever seen (R4-log-cache-no-eviction). */
+const NOTICE_LOG_CACHE_MAX = 64
+
+function cacheNoticeLog(file: string, entry: CachedNoticeLog): void {
+	if (!NOTICE_LOG_CACHE.has(file) && NOTICE_LOG_CACHE.size >= NOTICE_LOG_CACHE_MAX) {
+		const oldest = NOTICE_LOG_CACHE.keys().next().value
+		if (oldest !== undefined) NOTICE_LOG_CACHE.delete(oldest)
+	}
+	NOTICE_LOG_CACHE.set(file, entry)
+}
 
 function loadNoticeLog(file: string): StoredNoticeRecord[] {
 	const stat = statSync(file)
@@ -619,7 +641,7 @@ function loadNoticeLog(file: string): StoredNoticeRecord[] {
 		entries.push(record)
 	}
 	if (entries.length === 0) throw new Error("log de avisos vacío")
-	NOTICE_LOG_CACHE.set(file, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, entries })
+	cacheNoticeLog(file, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, entries })
 	return entries
 }
 
@@ -668,7 +690,7 @@ function writeNoticeLogAtomic(file: string, entries: readonly StoredNoticeRecord
 	const content = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`
 	writeFileAtomicSync(file, content, 0o600)
 	const stat = statSync(file)
-	NOTICE_LOG_CACHE.set(file, {
+	cacheNoticeLog(file, {
 		ino: stat.ino,
 		size: stat.size,
 		mtimeMs: stat.mtimeMs,
@@ -800,6 +822,24 @@ export function liveSessionIdsWithLeases(
 		if (isLeaseLive(leases.get(session.sessionId), nowMs)) live.add(session.sessionId)
 	}
 	return live
+}
+
+/**
+ * Removes expired leases of sessions no longer being observed, so the lease directory does not grow forever with
+ * session churn (R4-lease-dir-unbounded). Live leases and leases of currently observed sessions are kept.
+ */
+export function pruneExpiredSessionLeases(root: string, observedSessionIds: ReadonlySet<string>, nowMs: number): number {
+	let removed = 0
+	for (const [sessionId, lease] of readSessionLeases(root)) {
+		if (observedSessionIds.has(sessionId) || isLeaseLive(lease, nowMs)) continue
+		try {
+			unlinkSync(leasePath(root, sessionId))
+			removed += 1
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue
+		}
+	}
+	return removed
 }
 
 /** Acquires the single-writer fencing lease of a notice store; another active owner is fenced out (S16). */
@@ -948,11 +988,20 @@ export function deliverNoticeRecords(
 	notices: readonly IdleNoticeRecord[],
 	nowMs: number,
 	maxRetries: number,
-): { delivered: IdleNoticeRecord[]; deadLettered: DeadLetteredNoticeRecord[] } {
+): { delivered: IdleNoticeRecord[]; deadLettered: DeadLetteredNoticeRecord[]; failures: NoticeRecordFailure[] } {
 	const delivered: IdleNoticeRecord[] = []
 	const deadLettered: DeadLetteredNoticeRecord[] = []
+	const failures: NoticeRecordFailure[] = []
+	const writer = acquireMonitorNoticeWriter(root, nowMs)
+	if (writer === undefined) {
+		// Fail closed on the write: without the store's writer lease no delivery attempt or dead-letter closure is
+		// persisted (S16), but the pending reminders still block the turn through the normal path (S26).
+		failures.push({ scope: ".writer.json", cause: "otro escritor mantiene el almacén de avisos" })
+		return { delivered: [...notices], deadLettered, failures }
+	}
 	for (const notice of notices) {
 		const attempts = notice.deliveryAttempts ?? 0
+		const expectedRevision = notice.revision ?? 0
 		if (attempts > maxRetries) {
 			const evidence: DeadLetterEvidence = {
 				state: notice.phase,
@@ -968,24 +1017,33 @@ export function deliverNoticeRecords(
 				escalatedToHuman: true,
 				evidence,
 			}
-			const closed = closeNoticeRecord(root, notice, closure, {
-				expectedRevision: notice.revision,
-				writer: acquireMonitorNoticeWriter(root, nowMs),
-				nowMs,
-			})
-			if (!closed) continue
-			deadLettered.push({ ...notice, ...closure, status: "dead-letter" } as DeadLetteredNoticeRecord)
+			try {
+				const closed = closeNoticeRecord(root, notice, closure, { expectedRevision, writer, nowMs })
+				if (!closed) {
+					failures.push({ scope: `${notice.sessionId}${LOG_SUFFIX}`, cause: "la escritura dead-letter perdió la revisión" })
+					continue
+				}
+				deadLettered.push({ ...notice, ...closure, status: "dead-letter" } as DeadLetteredNoticeRecord)
+			} catch (error) {
+				failures.push({ scope: `${notice.sessionId}${LOG_SUFFIX}`, cause: causeOf(error) })
+			}
 			continue
 		}
 		const updated: IdleNoticeRecord = { ...notice, deliveryAttempts: attempts + 1, lastDeliveredAtMs: nowMs }
-		publishNoticeRecord(root, updated, {
-			expectedRevision: notice.revision,
-			writer: acquireMonitorNoticeWriter(root, nowMs),
-			nowMs,
-		})
-		delivered.push(updated)
+		try {
+			const written = publishNoticeRecord(root, updated, { expectedRevision, writer, nowMs })
+			if (!written) {
+				// A compare-and-swap rejection is not a delivery: reporting it would repeat the reminder without
+				// advancing the persisted retry counter (R4-unfenced-delivery-writes).
+				failures.push({ scope: `${notice.sessionId}${LOG_SUFFIX}`, cause: "la entrega perdió la revisión" })
+				continue
+			}
+			delivered.push(updated)
+		} catch (error) {
+			failures.push({ scope: `${notice.sessionId}${LOG_SUFFIX}`, cause: causeOf(error) })
+		}
 	}
-	return { delivered, deadLettered }
+	return { delivered, deadLettered, failures }
 }
 
 /** One visible line that escalates a dead-lettered notice to the human with its bounded evidence (S19). */
@@ -1289,6 +1347,7 @@ function autoResolvedClosure(
 	record: IdleNoticeRecord,
 	session: SessionState | undefined,
 	isLive: boolean,
+	hasLiveSuccessorInWorktree: boolean,
 	nowMs: number,
 ): NoticeClosureInput {
 	if (session === undefined) {
@@ -1300,7 +1359,9 @@ function autoResolvedClosure(
 		}
 	}
 	const observedStep = boundedLine(session.openTool ?? session.lastStep, NOTICE_FIELD_MAX) ?? record.lastStep ?? "no disponible"
-	if (!isLive) {
+	// `relaunched` is only justified by a newer live session in the same worktree/cwd (R3-3); otherwise the observed
+	// change is the session itself advancing, never a phantom relaunch.
+	if (!isLive && hasLiveSuccessorInWorktree) {
 		return {
 			status: "auto-resolved",
 			closedAtMs: nowMs,
