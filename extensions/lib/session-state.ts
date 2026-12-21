@@ -142,6 +142,8 @@ export interface SessionState {
 	openTool: string | undefined
 	/** The last tool call the active branch records, open or already answered: the last observed step. */
 	lastStep: string | undefined
+	/** The last non-empty line of assistant text on the active branch, when the session produced one. */
+	lastAssistant: string | undefined
 	/** The asking tool of a `pending` or `defect` session. */
 	questionTool: string | undefined
 	lastActivityMs: number
@@ -151,6 +153,29 @@ export interface SessionState {
 	question: SessionQuestion | undefined
 	defect: string | undefined
 	defectQuestion: string | undefined
+}
+
+/**
+ * The worktree/cwd a session belongs to: its recorded worktree root when it has one, else its header cwd. Two
+ * session files in the same worktree are two sessions of one checkout, and only the newest one is still live.
+ */
+export function tabWorktreeOf(session: Pick<SessionState, "worktree" | "cwd">): string {
+	return session.worktree ?? session.cwd ?? "desconocido"
+}
+
+/**
+ * The live sessions of a scan: one per worktree/cwd, the one with the newest session id (session ids order by
+ * creation time, as `orchestratorOf` already relies on). Older files in the same worktree are closed or
+ * relaunched ghosts, so they never count as unresolved stuck sessions or current progress records.
+ */
+export function liveSessionIds(sessions: readonly SessionState[]): Set<string> {
+	const newestByTab = new Map<string, SessionState>()
+	for (const session of sessions) {
+		const key = tabWorktreeOf(session)
+		const current = newestByTab.get(key)
+		if (current === undefined || session.sessionId > current.sessionId) newestByTab.set(key, session)
+	}
+	return new Set([...newestByTab.values()].map((session) => session.sessionId))
 }
 
 export interface SessionStoreFailure {
@@ -206,6 +231,8 @@ interface ParsedSession {
 	openTool: string | undefined
 	/** The name of the last tool call on the active branch, whether or not a result answered it. */
 	lastStep: string | undefined
+	/** The last non-empty line of assistant text on the active branch. */
+	lastAssistant: string | undefined
 }
 
 const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, stalled: 2, idle: 3, advancing: 4 }
@@ -410,6 +437,7 @@ function stateOf(
 		defectQuestion: ask?.defect === undefined ? undefined : ask.questionText,
 		openTool: parsed.openTool,
 		lastStep: parsed.lastStep,
+		lastAssistant: parsed.lastAssistant,
 		questionTool: ask?.tool,
 	}
 	return state
@@ -501,6 +529,7 @@ function parseSessionFile(file: string): ParsedSession {
 		openAsk: undefined,
 		openTool: undefined,
 		lastStep: undefined,
+		lastAssistant: undefined,
 	}
 	const results = new Set<string>()
 	for (const entry of entries) {
@@ -544,7 +573,13 @@ function parseSessionFile(file: string): ParsedSession {
 		}
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue
 		for (const part of message.content as Record<string, unknown>[]) {
-			if (part === null || typeof part !== "object" || part.type !== "toolCall") continue
+			if (part === null || typeof part !== "object") continue
+			if (part.type === "text") {
+				const line = lastNonEmptyLine(part.text)
+				if (line !== undefined) parsed.lastAssistant = line
+				continue
+			}
+			if (part.type !== "toolCall") continue
 			const callId = typeof part.id === "string" ? part.id : undefined
 			const tool = typeof part.name === "string" ? part.name : undefined
 			if (callId === undefined || tool === undefined) continue
@@ -650,6 +685,15 @@ function textOf(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined
 	const line = firstLine(value)
 	return line.length === 0 ? undefined : line
+}
+
+function lastNonEmptyLine(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const lines = value
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0)
+	return lines.at(-1)
 }
 
 function cap(text: string): string {
