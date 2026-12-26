@@ -17,17 +17,23 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { parseMonitorArgument } from "./lib/command.ts"
+import type { MonitorEnv } from "./lib/env.ts"
 import { monitorRegistry, type MonitorRegistry, type MonitorStartOutcome } from "./lib/registry.ts"
+import { registerWorkspaceSessionStart } from "./lib/workspace.ts"
 
 export const COMMAND = "gs-monitor"
 
 export interface GsMonitorDeps {
 	/** The registry to drive; defaults to the process-wide one every monitor registers into. */
 	registry?: MonitorRegistry
+	/** Environment for the automatic herdr workspace scope; defaults to `process.env`. */
+	env?: MonitorEnv
 }
 
 export function gsMonitor(pi: ExtensionAPI, deps: GsMonitorDeps = {}): void {
 	const registry = deps.registry ?? monitorRegistry
+	const env = deps.env ?? process.env
+	registerWorkspaceSessionStart(pi, env)
 
 	pi.registerCommand(COMMAND, {
 		description:

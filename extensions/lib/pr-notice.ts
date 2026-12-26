@@ -46,6 +46,8 @@ import {
 import { firstLine } from "./monitor.ts"
 import { resolveNoticeRoot } from "./idle-notice.ts"
 import type { CheckSummary } from "./prs.ts"
+import { resolveSessionsRoot } from "./sessions.ts"
+import { workspaceStoreRoot } from "./workspace.ts"
 
 /** Schema of one pending/closed PR notice record. */
 export const PR_NOTICE_SCHEMA = "gs-monitor.pr-notice/v1"
@@ -184,6 +186,9 @@ export interface PrSyncResult extends PrNoticeScan {
 export function resolvePrNoticeRoot(options: { env?: MonitorEnv; sessionsRoot?: string; homeDir?: string } = {}): string {
 	const override = options.env?.[PR_NOTICE_DIR_ENV]?.trim()
 	if (override !== undefined && override.length > 0) return override
+	const sessionsRoot = options.sessionsRoot ?? resolveSessionsRoot({ env: options.env, homeDir: options.homeDir })
+	const workspaceRoot = workspaceStoreRoot({ env: options.env, sessionsRoot })
+	if (workspaceRoot !== undefined) return join(workspaceRoot, "prs")
 	return join(resolveNoticeRoot(options), "prs")
 }
 

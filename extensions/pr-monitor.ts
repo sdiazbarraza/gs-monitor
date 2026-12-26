@@ -63,6 +63,11 @@ import {
 import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
 import { createSessionStateReader } from "./lib/session-state.ts"
 import { resolveSessionsRoot } from "./lib/sessions.ts"
+import {
+	registerWorkspaceSessionStart,
+	workspaceSessionFilterIds,
+	workspaceSessionScope,
+} from "./lib/workspace.ts"
 
 export const COMMAND = "pr-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_PR_INTERVAL_MS"
@@ -110,6 +115,7 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	// S24: the gh state cache lives in process memory only, never written to disk.
 	const ghCache = createGhStateCache(readIntervalMs(env, GH_CACHE_TTL_ENV, GH_CACHE_TTL_MS))
 	const reader = createSessionStateReader()
+	registerWorkspaceSessionStart(pi, env)
 
 	// The last text announced; a refresh that repeats it sends nothing.
 	let announced: string | undefined
@@ -128,9 +134,13 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 					nowMs,
 				})
 				const lines = [...report.lines]
+				const scope = workspaceSessionScope({ env, sessionsRoot })
+				for (const failure of scope.failures) {
+					lines.push(degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
+				}
 				// S24: a degraded read keeps existing records untouched; only a complete read reconciles them.
 				if (!report.degraded) {
-					const orchestratorId = orchestratorIdFor(ctx as unknown as PrSessionContext, nowMs)
+					const orchestratorId = orchestratorIdFor(ctx as unknown as PrSessionContext, nowMs, scope)
 					if (orchestratorId !== undefined) {
 						const observations = report.pullRequests.map((pullRequest) =>
 							prObservationOf(pullRequest, report.repoRoot ?? ctx.cwd),
@@ -162,12 +172,15 @@ export function prMonitor(pi: ExtensionAPI, deps: PrMonitorDeps = {}): void {
 	})
 
 	/** The orchestrator session this activation reports to, or undefined when the session has no id yet. */
-	function orchestratorIdFor(ctx: PrSessionContext, nowMs: number): string | undefined {
+	function orchestratorIdFor(ctx: PrSessionContext, nowMs: number, scope: ReturnType<typeof workspaceSessionScope>): string | undefined {
 		const own = ownSessionId(ctx)
 		if (own === undefined) return undefined
 		let sessions
 		try {
-			sessions = reader.scan(sessionsRoot, { nowMs }).sessions
+			sessions = reader.scan(sessionsRoot, {
+				nowMs,
+				sessionIds: workspaceSessionFilterIds(scope, own),
+			}).sessions
 		} catch {
 			return own
 		}

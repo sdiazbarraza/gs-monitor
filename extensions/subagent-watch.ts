@@ -36,18 +36,26 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { parseMonitorArgument } from "./lib/command.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
-import { createMonitor, type MonitorContext, type MonitorTimers } from "./lib/monitor.ts"
+import { createMonitor, degradedLine, type MonitorContext, type MonitorTimers } from "./lib/monitor.ts"
 import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
+import { readLivePresence, resolveSessionsRoot } from "./lib/sessions.ts"
 import {
 	formatWatchLines,
 	readSubagentTasks,
+	resolveSubagentPresenceRoot,
 	resolveSubagentTasksRoot,
 	SUBAGENT_INTERVAL_ENV,
 	SUBAGENT_INTERVAL_MS,
 	SUBAGENT_STALL_ENV,
 	SUBAGENT_STALL_MS,
 	SUBAGENT_TASKS_DIR_ENV,
+	watchReportKey,
 } from "./lib/subagent-tasks.ts"
+import {
+	filterTasksForWorkspace,
+	registerWorkspaceSessionStart,
+	workspaceSessionScope,
+} from "./lib/workspace.ts"
 
 export const COMMAND = "subagent-watch"
 export const INTERVAL_ENV = SUBAGENT_INTERVAL_ENV
@@ -71,29 +79,41 @@ export function subagentWatch(pi: ExtensionAPI, deps: SubagentWatchDeps = {}): v
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SUBAGENT_INTERVAL_MS)
 	const thresholdMs = readIntervalMs(env, STALL_ENV, SUBAGENT_STALL_MS)
 	const registry = deps.registry ?? monitorRegistry
+	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
+	registerWorkspaceSessionStart(pi, env)
 
-	// The last text announced; a refresh that repeats it sends nothing.
-	let announced: string | undefined
+	// The last stable state announced; a refresh that only moves the minute counter sends nothing again.
+	let announcedKey: string | undefined
+	let currentKey: string | undefined
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
 		intervalMs,
 		timers: deps.timers,
 		// A read-only refresh: no steering, no cancel, no write. A throw becomes the "no disponible" line.
-		refresh: async () =>
-			formatWatchLines(readSubagentTasks(resolveSubagentTasksRoot({ env, homeDir: env.HOME })), {
-				nowMs: now(),
-				thresholdMs,
-				command: COMMAND,
-			}),
+		refresh: async (ctx) => {
+			currentKey = undefined
+			const scope = workspaceSessionScope({ env, sessionsRoot })
+			const tasksRoot = resolveSubagentTasksRoot({ env, homeDir: env.HOME })
+			const own = ctx.sessionManager?.getSessionId?.()
+			const tasks = filterTasksForWorkspace(readSubagentTasks(tasksRoot), scope, own)
+			const nowMs = now()
+			const presenceRoot = resolveSubagentPresenceRoot({ env, homeDir: env.HOME, tasksRoot })
+			const presence = presenceRoot === undefined ? undefined : readLivePresence(presenceRoot, { nowMs })
+			const options = { nowMs, thresholdMs, command: COMMAND, liveTaskIds: presence?.runningTaskIds }
+			const failureLines = scope.failures.map((failure) => degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
+			currentKey = failureLines.length === 0 ? watchReportKey(tasks, options) : `${watchReportKey(tasks, options)}\n${failureLines.join("\n")}`
+			return [...formatWatchLines(tasks, options), ...failureLines]
+		},
 		// S13: the report is context for the model, never painted in the human's window.
 		deliver: (_ctx, lines) => {
 			const text = lines.join("\n")
-			if (text === announced) return
+			const key = currentKey ?? text
+			if (key === announcedKey) return
 			pi.sendMessage(
 				{ customType: MESSAGE_TYPE, content: `${HEADER}\n\n${text}`, display: false },
 				{ deliverAs: "steer" },
 			)
-			announced = text
+			announcedKey = key
 		},
 	})
 
@@ -102,14 +122,15 @@ export function subagentWatch(pi: ExtensionAPI, deps: SubagentWatchDeps = {}): v
 		name: COMMAND,
 		start: (ctx) => monitor.start(ctx),
 		stop: () => {
-			announced = undefined
+			announcedKey = undefined
+			currentKey = undefined
 			monitor.stop()
 		},
 	})
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Reporta los subagentes que siguen en ejecución sin avance más allá del umbral, con el paso donde se detuvieron y la llamada que debe ejecutar el orquestador. Uso: /subagent-watch on|off.",
+			"Reporta solo los subagentes vivos (seguidos por presence) que siguen en ejecución sin avance más allá del umbral, con el paso donde se detuvieron y la llamada que debe ejecutar el orquestador; omite los registros fantasma y no repite el mismo aviso cuando solo cambian los minutos. Uso: /subagent-watch on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
@@ -117,7 +138,8 @@ export function subagentWatch(pi: ExtensionAPI, deps: SubagentWatchDeps = {}): v
 				return
 			}
 			if (parsed.action === "on") {
-				announced = undefined
+				announcedKey = undefined
+				currentKey = undefined
 				await registry.start(COMMAND, ctx)
 				ctx.ui.notify(
 					`subagent-watch activado (umbral ${minutes(thresholdMs)}, refresco cada ${seconds(intervalMs)}).`,

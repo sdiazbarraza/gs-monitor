@@ -25,6 +25,8 @@
  * child session (GENTLE_PI_AGENTS_CHILD=1) the extension does nothing.
  */
 
+import { registerWorkspaceSessionStart } from "./lib/workspace.ts"
+
 /** Roots whose targets may be auto-approved for any tool. Add this machine's directories here. */
 const SAFE_ROOTS: readonly string[] = [
 	"/home/dona/Proyectos/gs-monitor",
@@ -90,7 +92,13 @@ export interface PromptEvent {
 }
 
 export interface PromptContext {
+	cwd?: string
 	ui?: { notify?: (message: string, level?: string) => void }
+	sessionManager?: {
+		getSessionId?(): string
+		getCwd?(): string
+		getSessionDir?(): string
+	}
 }
 
 export interface ExecResult {
@@ -128,6 +136,7 @@ type Rule = "cross-session" | "path-confirm"
 export function promptAutoanswer(pi: ExtensionHost, deps: PromptAutoanswerDeps = {}): void {
 	const env = deps.env ?? process.env
 	const sleep = deps.sleep ?? defaultSleep
+	registerWorkspaceSessionStart(pi as { on(event: string, handler: (event: unknown, ctx: PromptContext) => unknown): unknown }, env)
 	pi.on("ui_prompt_start", (event, ctx) => handlePrompt(pi, event, ctx, env, sleep))
 }
 
