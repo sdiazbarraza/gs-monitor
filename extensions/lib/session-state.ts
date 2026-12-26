@@ -101,6 +101,8 @@ const ASK_TOOL = /^ask_user/
 /** Reasons a question is a defect instead of an answerable item. */
 export const DEFECT_NO_OPTIONS = "pregunta sin alternativas"
 const LONGEST_TASK = 80
+/** The report never paints more than this many live session lines; the rest are counted in the omitted line. */
+export const MAX_REPORTED_SESSIONS = 5
 
 export type SessionPhase = "advancing" | "idle" | "stalled" | "pending" | "defect"
 
@@ -164,18 +166,60 @@ export function tabWorktreeOf(session: Pick<SessionState, "worktree" | "cwd">): 
 }
 
 /**
+ * The worktree identity used to decide which session of a checkout is live: the header `cwd` when recorded (each
+ * worktree of a repository has its own cwd), else the recorded worktree root. Unlike `tabWorktreeOf`, it does not
+ * let a recorded worktree root override a differing cwd, so a session that lacks the worktree custom entry is still
+ * grouped with the newer live session of the same worktree.
+ */
+export function worktreeKeyOf(session: Pick<SessionState, "worktree" | "cwd">): string {
+	const cwd = session.cwd?.trim()
+	if (cwd !== undefined && cwd.length > 0) return cwd
+	const worktree = session.worktree?.trim()
+	if (worktree !== undefined && worktree.length > 0) return worktree
+	return "desconocido"
+}
+
+/**
  * The live sessions of a scan: one per worktree/cwd, the one with the newest session id (session ids order by
  * creation time, as `orchestratorOf` already relies on). Older files in the same worktree are closed or
  * relaunched ghosts, so they never count as unresolved stuck sessions or current progress records.
  */
 export function liveSessionIds(sessions: readonly SessionState[]): Set<string> {
-	const newestByTab = new Map<string, SessionState>()
+	const newestByWorktree = new Map<string, SessionState>()
 	for (const session of sessions) {
-		const key = tabWorktreeOf(session)
-		const current = newestByTab.get(key)
-		if (current === undefined || session.sessionId > current.sessionId) newestByTab.set(key, session)
+		const key = worktreeKeyOf(session)
+		const current = newestByWorktree.get(key)
+		if (current === undefined || session.sessionId > current.sessionId) newestByWorktree.set(key, session)
 	}
-	return new Set([...newestByTab.values()].map((session) => session.sessionId))
+	return new Set([...newestByWorktree.values()].map((session) => session.sessionId))
+}
+
+/**
+ * The sessions a report may list: one per worktree/cwd, the newest session id (session ids order by creation
+ * time), and only those whose live presence heartbeat is fresh when presence information is available. Older files
+ * in the same worktree are superseded ghosts and never appear in the report.
+ */
+export function liveReportSessions(
+	sessions: readonly SessionState[],
+	liveHashes?: ReadonlySet<string>,
+): SessionState[] {
+	const candidates =
+		liveHashes === undefined
+			? sessions
+			: sessions.filter((session) => liveHashes.has(presenceSessionHash(session.sessionId)))
+	const newestByWorktree = new Map<string, SessionState>()
+	for (const session of candidates) {
+		const key = session.cwd ?? session.worktree ?? session.folder ?? "desconocido"
+		const current = newestByWorktree.get(key)
+		if (
+			current === undefined ||
+			session.sessionId > current.sessionId ||
+			(session.sessionId === current.sessionId && session.file > current.file)
+		) {
+			newestByWorktree.set(key, session)
+		}
+	}
+	return sortSessions([...newestByWorktree.values()])
 }
 
 export interface SessionStoreFailure {
@@ -194,6 +238,12 @@ export interface SessionStateOptions {
 	thresholdMs?: number
 	/** When given, only sessions whose id is in this set are returned (herdr workspace scope). */
 	sessionIds?: ReadonlySet<string>
+}
+
+export interface SessionStateFormatOptions extends SessionStateOptions {
+	command?: string
+	/** Hashes (`sha256(sessionId)`) of live sessions from Gentle Shell's presence, when available. */
+	liveSessionHashes?: ReadonlySet<string>
 }
 
 export interface SessionStateReader {
@@ -348,25 +398,61 @@ export function scanSessionStates(root: string, options: SessionStateOptions = {
  */
 export function formatSessionStateLines(
 	scan: SessionStateScan,
-	options: SessionStateOptions & { command?: string } = {},
+	options: SessionStateFormatOptions = {},
 ): string[] {
 	const command = options.command ?? "session-state"
-	const count = (phase: SessionPhase): number => scan.sessions.filter((session) => session.phase === phase).length
+	const sessions = liveReportSessions(scan.sessions, options.liveSessionHashes)
+	const shown = sessions.slice(0, MAX_REPORTED_SESSIONS)
+	const count = (phase: SessionPhase): number => sessions.filter((session) => session.phase === phase).length
 	const stopped = count("idle") + count("stalled")
 	const header =
-		scan.sessions.length === 0
+		sessions.length === 0
 			? `${command} · sin sesiones con persona · ninguna sesión del store tiene la entrada ${PERSONA_ENTRY}`
-			: `${command} · ${scan.sessions.length} ${scan.sessions.length === 1 ? "sesión" : "sesiones"} · pendientes ${count("pending")} · defectos ${count("defect")} · detenidas ${stopped}`
+			: `${command} · ${sessions.length} ${sessions.length === 1 ? "sesión" : "sesiones"} · pendientes ${count("pending")} · defectos ${count("defect")} · detenidas ${stopped}`
 	const lines = [scan.failures.length === 0 ? header : `${header} · no disponible ${scan.failures.length}`]
-	for (const session of scan.sessions) {
+	for (const session of shown) {
 		lines.push(sessionLine(session))
 		if (session.phase === "pending" && session.question !== undefined) {
 			lines.push(questionLine(session), orchestratorLine(session))
 		}
 		if (session.phase === "defect") lines.push(defectLine(session))
 	}
+	const omitted = sessions.length - shown.length
+	if (omitted > 0) lines.push(`… ${omitted} ${omitted === 1 ? "sesión" : "sesiones"} más`)
 	for (const failure of scan.failures) lines.push(`${command} · no disponible: ${failure.scope}: ${failure.cause}`)
 	return lines
+}
+
+/** Stable key of the report: the minutes without progress are left out, so only a real state change delivers. */
+export function sessionStateReportKey(scan: SessionStateScan, options: SessionStateFormatOptions = {}): string {
+	const command = options.command ?? "session-state"
+	const sessions = liveReportSessions(scan.sessions, options.liveSessionHashes)
+	const shown = sessions.slice(0, MAX_REPORTED_SESSIONS)
+	const count = (phase: SessionPhase): number => sessions.filter((session) => session.phase === phase).length
+	return JSON.stringify([
+		command,
+		sessions.length,
+		count("pending"),
+		count("defect"),
+		count("idle") + count("stalled"),
+		shown.map((session) => [
+			session.sessionId,
+			session.persona,
+			session.project,
+			session.task ?? null,
+			session.phase,
+			session.openTool ?? null,
+			session.cwd ?? null,
+			session.worktree ?? null,
+			session.question?.tool ?? null,
+			session.question?.requestId ?? null,
+			session.question?.items.map((item) => [item.text, item.options.map((option) => [option.label, option.description ?? null])]) ?? null,
+			session.defect ?? null,
+			session.defectQuestion ?? null,
+		]),
+		Math.max(0, sessions.length - shown.length),
+		scan.failures.map((failure) => [failure.scope, failure.cause]),
+	])
 }
 
 /** `persona <id> · <project> · <task> · <phase> · <N> min sin avance · cwd <cwd>[ · worktree <root>]`. */

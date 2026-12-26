@@ -47,9 +47,10 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import type { MonitorEnv } from "./env.ts"
 import { firstLine } from "./monitor.ts"
+import { PRESENCE_DIR_ENV } from "./sessions.ts"
 
 /** Five minutes without an observable change: the default stall threshold (S3). */
 export const SUBAGENT_STALL_MS = 5 * 60_000
@@ -123,6 +124,11 @@ export interface WatchOptions {
 	thresholdMs?: number
 	/** The command name that prefixes the lines; defaults to `subagent-watch`. */
 	command?: string
+	/**
+	 * The task ids a live presence record still tracks, when presence is available. A `running` record absent from
+	 * this set is a ghost left by a dead process and is skipped; undefined keeps the legacy status-only view.
+	 */
+	liveTaskIds?: ReadonlySet<string>
 }
 
 /**
@@ -136,6 +142,18 @@ export function resolveSubagentTasksRoot(options: { env?: MonitorEnv; homeDir?: 
 	if (override !== undefined && override.length > 0) return resolve(override)
 	const home = options.homeDir?.trim() || options.env?.HOME?.trim() || homedir()
 	return join(home, DEFAULT_AGENT_DIR, "agent", "gentle-agents", "tasks")
+}
+
+/** The presence directory beside the task store, or undefined when a custom store has no presence sibling. */
+export function resolveSubagentPresenceRoot(options: {
+	env?: MonitorEnv
+	homeDir?: string
+	tasksRoot?: string
+}): string | undefined {
+	const override = options.env?.[PRESENCE_DIR_ENV]?.trim()
+	if (override !== undefined && override.length > 0) return resolve(override)
+	const tasksRoot = options.tasksRoot ?? resolveSubagentTasksRoot(options)
+	return basename(tasksRoot) === "tasks" ? join(dirname(tasksRoot), "presence") : undefined
 }
 
 /**
@@ -162,6 +180,7 @@ export function watchSubagentTasks(tasks: SubagentTask[], options: WatchOptions 
 	const watches: TaskWatch[] = []
 	for (const task of tasks) {
 		if (task.status !== WATCHED_STATUS) continue
+		if (options.liveTaskIds !== undefined && !options.liveTaskIds.has(task.id)) continue
 		const lastChangeMs = Math.max(task.lastActivityMs, task.fileMtimeMs)
 		const idleMs = Math.max(0, nowMs - lastChangeMs)
 		const phase: SubagentPhase =
@@ -176,6 +195,30 @@ export function watchSubagentTasks(tasks: SubagentTask[], options: WatchOptions 
 		})
 	}
 	return watches.sort((left, right) => right.idleMs - left.idleMs || left.task.id.localeCompare(right.task.id))
+}
+
+/**
+ * The stable key of a watch report: what changed is worth announcing, while the minutes without progress are not.
+ * A refresh with the same key sends nothing again even when the minute counter moved on.
+ */
+export function watchReportKey(tasks: SubagentTask[], options: WatchOptions = {}): string {
+	const command = options.command ?? "subagent-watch"
+	const thresholdMs = options.thresholdMs ?? SUBAGENT_STALL_MS
+	const watches = watchSubagentTasks(tasks, { ...options, thresholdMs })
+	return JSON.stringify([
+		command,
+		thresholdMs,
+		watches.map((watch) => [
+			watch.task.id,
+			watch.task.label,
+			watch.task.lastStep,
+			watch.phase,
+			watch.stoppedIn,
+			watch.task.threadItems,
+			watch.task.toolCalls,
+			watch.task.sessionPath ?? null,
+		]),
+	])
 }
 
 /**
