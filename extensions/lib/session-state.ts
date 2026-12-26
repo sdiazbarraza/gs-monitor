@@ -428,19 +428,40 @@ export interface HerdrSessionStatesOptions {
  * store session so the last assistant text, pending question and notice identity stay available (S1, S2, S5).
  */
 export function sessionStatesFromHerdr(options: HerdrSessionStatesOptions): SessionState[] {
-	const states: SessionState[] = []
+	// S4: pane_id order makes the assignment deterministic regardless of the snapshot order.
+	const panes = [...options.panes].sort((left, right) =>
+		left.pane_id < right.pane_id ? -1 : left.pane_id > right.pane_id ? 1 : 0,
+	)
+	const titles = panes.map((pane) => parseHerdrTitle(pane.terminal_title))
+	const matchedByPane: (SessionState | undefined)[] = panes.map(() => undefined)
 	const usedStoreSessions = new Set<string>()
-	for (const pane of options.panes) {
-		const title = parseHerdrTitle(pane.terminal_title)
-		const matched = storeSessionForPane(pane, options.storeSessions, usedStoreSessions, title.persona)
-		if (matched !== undefined) usedStoreSessions.add(matched.sessionId)
+	// Pass 1: panes whose title names a persona claim the newest unused store session of that persona at their cwd.
+	panes.forEach((pane, index) => {
+		const persona = titles[index].persona
+		if (persona === undefined) return
+		const matched = storeSessionForPane(pane, options.storeSessions, usedStoreSessions, persona)
+		if (matched === undefined) return
+		usedStoreSessions.add(matched.sessionId)
+		matchedByPane[index] = matched
+	})
+	// Pass 2: a persona-less pane joins a store session at its cwd only when exactly one unused candidate remains.
+	panes.forEach((pane, index) => {
+		if (titles[index].persona !== undefined) return
+		const matched = uniqueStoreSessionForPane(pane, options.storeSessions, usedStoreSessions)
+		if (matched === undefined) return
+		usedStoreSessions.add(matched.sessionId)
+		matchedByPane[index] = matched
+	})
+	const states: SessionState[] = panes.map((pane, index) => {
+		const title = titles[index]
+		const matched = matchedByPane[index]
 		const lastActivityMs = options.activity.observe(pane, matched?.lastActivityMs, options.nowMs)
 		const idleMs = Math.max(0, options.nowMs - lastActivityMs)
 		const phase = herdrPhase(pane, matched, idleMs, options.thresholdMs)
 		const cwd = pane.foreground_cwd ?? pane.cwd ?? matched?.cwd
 		const question = phase === "pending" ? matched?.question : undefined
 		const defect = phase === "defect" ? matched?.defect : undefined
-		states.push({
+		return {
 			persona: title.persona ?? matched?.persona ?? "sin persona",
 			paneId: pane.pane_id,
 			project: title.topic ?? matched?.project ?? (cwd === undefined ? "sin proyecto" : basename(cwd) || "sin proyecto"),
@@ -464,9 +485,18 @@ export function sessionStatesFromHerdr(options: HerdrSessionStatesOptions): Sess
 			question,
 			defect,
 			defectQuestion: phase === "defect" ? matched?.defectQuestion : undefined,
-		})
-	}
+		}
+	})
 	return sortSessions(states)
+}
+
+function paneWantedCwds(pane: HerdrPaneSession): Set<string> {
+	const wanted = new Set<string>()
+	for (const raw of [pane.foreground_cwd, pane.cwd]) {
+		const path = canonicalCwd(raw)
+		if (path !== undefined) wanted.add(path)
+	}
+	return wanted
 }
 
 function storeSessionForPane(
@@ -475,11 +505,7 @@ function storeSessionForPane(
 	used: ReadonlySet<string>,
 	persona: string | undefined,
 ): SessionState | undefined {
-	const wanted = new Set<string>()
-	for (const raw of [pane.foreground_cwd, pane.cwd]) {
-		const path = canonicalCwd(raw)
-		if (path !== undefined) wanted.add(path)
-	}
+	const wanted = paneWantedCwds(pane)
 	if (wanted.size === 0) return undefined
 	let newest: SessionState | undefined
 	for (const session of sessions) {
@@ -487,10 +513,28 @@ function storeSessionForPane(
 		const cwd = canonicalCwd(session.cwd)
 		if (cwd === undefined || !wanted.has(cwd)) continue
 		// A pane whose title names a persona never borrows the store session of another persona.
-		if (persona !== undefined && session.persona.toLowerCase() !== persona) continue
+		if (persona !== undefined && session.persona.toLowerCase() !== persona.toLowerCase()) continue
 		if (newest === undefined || session.sessionId > newest.sessionId) newest = session
 	}
 	return newest
+}
+
+function uniqueStoreSessionForPane(
+	pane: HerdrPaneSession,
+	sessions: readonly SessionState[],
+	used: ReadonlySet<string>,
+): SessionState | undefined {
+	const wanted = paneWantedCwds(pane)
+	if (wanted.size === 0) return undefined
+	let found: SessionState | undefined
+	for (const session of sessions) {
+		if (used.has(session.sessionId)) continue
+		const cwd = canonicalCwd(session.cwd)
+		if (cwd === undefined || !wanted.has(cwd)) continue
+		if (found !== undefined) return undefined
+		found = session
+	}
+	return found
 }
 
 function canonicalCwd(value: string | undefined): string | undefined {

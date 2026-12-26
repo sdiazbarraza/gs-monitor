@@ -98,7 +98,12 @@ import {
 } from "./lib/delegation-guard.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
 import { defaultExec, type Exec } from "./lib/exec.ts"
-import { createHerdrActivityTracker, readHerdrSessions } from "./lib/herdr-socket.ts"
+import {
+	createHerdrActivityTracker,
+	HERDR_TURN_END_TIMEOUT_ENV,
+	HERDR_TURN_END_TIMEOUT_MS,
+	readHerdrSessions,
+} from "./lib/herdr-socket.ts"
 import {
 	createMonitor,
 	degradedLine,
@@ -651,7 +656,12 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		const nowMs = now()
 		const scope = workspaceSessionScope({ env, sessionsRoot })
 		for (const failure of scope.failures) lines.push(degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
-		const herdr = await readHerdrSessions({ env, exec, cwd })
+		const herdr = await readHerdrSessions({
+			env,
+			exec,
+			cwd,
+			timeoutMs: readIntervalMs(env, HERDR_TURN_END_TIMEOUT_ENV, HERDR_TURN_END_TIMEOUT_MS),
+		})
 		const storeScan = reader.scan(sessionsRoot, {
 			nowMs,
 			thresholdMs,

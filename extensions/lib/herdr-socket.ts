@@ -25,6 +25,9 @@ export const HERDR_BIN_ENV = "HERDR_BIN_PATH"
 /** Timeout of the read-only `herdr api snapshot` call. */
 export const HERDR_SNAPSHOT_TIMEOUT_ENV = "GS_MONITOR_HERDR_TIMEOUT_MS"
 export const HERDR_SNAPSHOT_TIMEOUT_MS = 5_000
+/** Bounded wait of the snapshot read on the turn-end notice refresh path (S3). */
+export const HERDR_TURN_END_TIMEOUT_ENV = "GS_MONITOR_HERDR_TURN_END_TIMEOUT_MS"
+export const HERDR_TURN_END_TIMEOUT_MS = 1_500
 
 /** Per-pane fields the herdr snapshot exposes (S2). */
 export interface HerdrPaneSession {
@@ -113,6 +116,8 @@ export async function readHerdrSessions(options: {
 	exec: Exec
 	cwd?: string
 	homeDir?: string
+	/** Overrides the env/default timeout of this snapshot read. */
+	timeoutMs?: number
 }): Promise<HerdrReadResult> {
 	const socketPath = herdrSocketPath({ env: options.env, homeDir: options.homeDir })
 	if (socketPath === undefined) return { status: "outside" }
@@ -122,7 +127,7 @@ export async function readHerdrSessions(options: {
 		const cause = error instanceof Error ? error.message : String(error)
 		return { status: "unavailable", cause: `${socketPath}: ${cause}`, socketPath }
 	}
-	const timeoutMs = readIntervalMs(options.env, HERDR_SNAPSHOT_TIMEOUT_ENV, HERDR_SNAPSHOT_TIMEOUT_MS)
+	const timeoutMs = options.timeoutMs ?? readIntervalMs(options.env, HERDR_SNAPSHOT_TIMEOUT_ENV, HERDR_SNAPSHOT_TIMEOUT_MS)
 	let result
 	try {
 		result = await options.exec(herdrBinary(options.env), ["api", "snapshot"], {
