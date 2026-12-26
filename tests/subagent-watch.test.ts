@@ -240,8 +240,8 @@ test("the extension registers one command and no subagent control surface", () =
 	const pi = makePi()
 	subagentWatch(pi.api as never, { env: {}, timers: makeTimers().timers, now: () => NOW })
 	assert.deepEqual([...pi.commands.keys()], [KEY])
-	// Only a command and the shutdown hook: it cannot and does not try to steer or cancel a subagent.
-	assert.deepEqual(pi.used, [`registerCommand:${KEY}`, "on:session_shutdown"])
+	// Only a command, the workspace registration hook and the shutdown hook: it cannot and does not try to steer or cancel a subagent.
+	assert.deepEqual(pi.used, ["on:session_start", `registerCommand:${KEY}`, "on:session_shutdown"])
 	assert.deepEqual(pi.sent, [])
 })
 

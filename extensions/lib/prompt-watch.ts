@@ -43,6 +43,7 @@ import { join } from "node:path"
 import type { MonitorEnv } from "./env.ts"
 import { firstLine, sessionMessage } from "./monitor.ts"
 import { resolveSessionsRoot } from "./sessions.ts"
+import { resolveWorkspaceStoreRoot } from "./workspace.ts"
 
 /** Record schema of one announcement, so a reader can tell its own records from anything else in the directory. */
 export const PROMPT_RECORD_SCHEMA = "gs-monitor.prompt/v1"
@@ -221,7 +222,7 @@ export function resolvePromptWatchRoot(options: { env?: MonitorEnv; sessionsRoot
 	const override = options.env?.[PROMPT_WATCH_DIR_ENV]?.trim()
 	if (override !== undefined && override.length > 0) return override
 	const sessionsRoot = options.sessionsRoot ?? resolveSessionsRoot({ env: options.env, homeDir: options.homeDir ?? homedir() })
-	return join(sessionsRoot, ".gs-monitor", "prompts")
+	return resolveWorkspaceStoreRoot({ env: options.env, sessionsRoot, kind: "prompts", overrideEnv: PROMPT_WATCH_DIR_ENV })
 }
 
 /** The record file of one session; the session id decides the name, and nothing outside it can escape the root. */

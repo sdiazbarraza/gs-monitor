@@ -31,25 +31,15 @@
  * anything; it only reports and obliges.
  */
 
-import {
-	closeSync,
-	existsSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	statSync,
-	unlinkSync,
-	writeSync,
-} from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs"
+import { join } from "node:path"
+import { writeFileAtomicSync } from "./atomic.ts"
 import { readIntervalMs, type MonitorEnv } from "./env.ts"
 import type { Exec } from "./exec.ts"
 import { firstLine, sessionMessage } from "./monitor.ts"
-import { tabWorktreeOf, type SessionState } from "./session-state.ts"
+import { tabWorktreeOf, worktreeKeyOf, type SessionState } from "./session-state.ts"
 import { resolveSessionsRoot } from "./sessions.ts"
+import { resolveWorkspaceStoreRoot } from "./workspace.ts"
 
 /** Record schema of one pending idle notice. */
 export const NOTICE_RECORD_SCHEMA = "gs-monitor.notice/v1"
@@ -249,7 +239,7 @@ export function resolveNoticeRoot(options: { env?: MonitorEnv; sessionsRoot?: st
 	const override = options.env?.[NOTICE_DIR_ENV]?.trim()
 	if (override !== undefined && override.length > 0) return override
 	const sessionsRoot = options.sessionsRoot ?? resolveSessionsRoot({ env: options.env, homeDir: options.homeDir })
-	return join(sessionsRoot, ".gs-monitor", "notices")
+	return resolveWorkspaceStoreRoot({ env: options.env, sessionsRoot, kind: "notices", overrideEnv: NOTICE_DIR_ENV })
 }
 
 /** Builds the pending record of one stuck session, preserving the moment it was first seen. */
@@ -698,45 +688,7 @@ function writeNoticeLogAtomic(file: string, entries: readonly StoredNoticeRecord
 	})
 }
 
-/** Crash-consistent write: temporary file, fsync and atomic rename, never writing the destination in place (S17). */
-export function writeFileAtomicSync(target: string, content: string, mode = 0o600): void {
-	const temp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-	let fd: number | undefined
-	try {
-		fd = openSync(temp, "wx", mode)
-		const data = Buffer.from(content, "utf8")
-		let offset = 0
-		while (offset < data.length) offset += writeSync(fd, data, offset, data.length - offset)
-		fsyncSync(fd)
-		closeSync(fd)
-		fd = undefined
-		renameSync(temp, target)
-		try {
-			const dirFd = openSync(dirname(target), "r")
-			try {
-				fsyncSync(dirFd)
-			} finally {
-				closeSync(dirFd)
-			}
-		} catch {
-			// Directory fsync is best-effort on platforms that do not support it.
-		}
-	} catch (error) {
-		if (fd !== undefined) {
-			try {
-				closeSync(fd)
-			} catch {
-				// Ignore cleanup failures while surfacing the original error.
-			}
-		}
-		try {
-			if (existsSync(temp)) unlinkSync(temp)
-		} catch {
-			// Same as above: never hide the failure that aborted the write.
-		}
-		throw error
-	}
-}
+export { writeFileAtomicSync } from "./atomic.ts"
 
 /** Writes or renews the liveness lease of one session with heartbeat and TTL (S15). */
 export function heartbeatSessionLease(
@@ -811,14 +763,14 @@ export function liveSessionIdsWithLeases(
 	leases: ReadonlyMap<string, SessionLease>,
 	nowMs: number,
 ): Set<string> {
-	const newestByTab = new Map<string, SessionState>()
+	const newestByWorktree = new Map<string, SessionState>()
 	for (const session of sessions) {
-		const key = tabWorktreeOf(session)
-		const current = newestByTab.get(key)
-		if (current === undefined || session.sessionId > current.sessionId) newestByTab.set(key, session)
+		const key = worktreeKeyOf(session)
+		const current = newestByWorktree.get(key)
+		if (current === undefined || session.sessionId > current.sessionId) newestByWorktree.set(key, session)
 	}
 	const live = new Set<string>()
-	for (const session of newestByTab.values()) {
+	for (const session of newestByWorktree.values()) {
 		if (isLeaseLive(leases.get(session.sessionId), nowMs)) live.add(session.sessionId)
 	}
 	return live

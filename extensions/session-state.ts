@@ -54,8 +54,14 @@ import {
 	SESSION_STATE_INTERVAL_MS,
 	SESSION_STATE_STALL_ENV,
 	SESSION_STATE_STALL_MS,
+	sessionStateReportKey,
 } from "./lib/session-state.ts"
-import { resolveSessionsRoot } from "./lib/sessions.ts"
+import { readLivePresence, readSessionScanCacheTtlMs, resolvePresenceRoot, resolveSessionsRoot } from "./lib/sessions.ts"
+import {
+	registerWorkspaceSessionStart,
+	workspaceSessionFilterIds,
+	workspaceSessionScope,
+} from "./lib/workspace.ts"
 
 export const COMMAND = "session-state"
 export const INTERVAL_ENV = SESSION_STATE_INTERVAL_ENV
@@ -77,32 +83,47 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 	const now = deps.now ?? (() => Date.now())
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSION_STATE_INTERVAL_MS)
 	const thresholdMs = readIntervalMs(env, STALL_ENV, SESSION_STATE_STALL_MS)
-	// One reader per activation: a file is parsed again only when it changed, so a refresh over a big store is cheap.
-	const reader = createSessionStateReader()
+	// One reader per activation: a file is parsed again only when it changed, and the whole scan is reused inside
+	// the short scan-cache TTL (GS_MONITOR_SESSION_SCAN_TTL_MS) unless the store directory mtime changes.
+	const reader = createSessionStateReader({ scanCacheTtlMs: readSessionScanCacheTtlMs(env), now })
 	const registry = deps.registry ?? monitorRegistry
+	registerWorkspaceSessionStart(pi, env)
 
-	// The last text delivered; a refresh that repeats it sends nothing.
-	let announced: string | undefined
+	// The last stable state delivered; a refresh that only moves the minute counter sends nothing again.
+	let announcedKey: string | undefined
+	let currentKey: string | undefined
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
 		intervalMs,
 		timers: deps.timers,
 		// Read-only: the root is the whole store, never this session's own project folder.
-		refresh: async () =>
-			formatSessionStateLines(reader.scan(resolveSessionsRoot({ env, homeDir: env.HOME }), { nowMs: now(), thresholdMs }), {
-				nowMs: now(),
+		refresh: async (ctx) => {
+			currentKey = undefined
+			const nowMs = now()
+			const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
+			const scope = workspaceSessionScope({ env, sessionsRoot })
+			const rawScan = reader.scan(sessionsRoot, {
+				nowMs,
 				thresholdMs,
-				command: COMMAND,
-			}),
+				sessionIds: workspaceSessionFilterIds(scope, ctx.sessionManager?.getSessionId?.()),
+			})
+			const scan = { sessions: rawScan.sessions, failures: [...rawScan.failures, ...scope.failures] }
+			const presenceRoot = resolvePresenceRoot({ env, homeDir: env.HOME, sessionsRoot })
+			const presence = presenceRoot === undefined ? undefined : readLivePresence(presenceRoot, { nowMs })
+			const options = { nowMs, thresholdMs, command: COMMAND, liveSessionHashes: presence?.sessionHashes }
+			currentKey = sessionStateReportKey(scan, options)
+			return formatSessionStateLines(scan, options)
+		},
 		// The report is context for the orchestrator, never painted in the human's window.
 		deliver: (_ctx, lines) => {
 			const text = lines.join("\n")
-			if (text === announced) return
+			const key = currentKey ?? text
+			if (key === announcedKey) return
 			pi.sendMessage(
 				{ customType: MESSAGE_TYPE, content: `${HEADER}\n\n${text}`, display: false },
 				{ deliverAs: "steer" },
 			)
-			announced = text
+			announcedKey = key
 		},
 	})
 
@@ -111,14 +132,15 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 		name: COMMAND,
 		start: (ctx) => monitor.start(ctx),
 		stop: () => {
-			announced = undefined
+			announcedKey = undefined
+			currentKey = undefined
 			monitor.stop()
 		},
 	})
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Entrega como contexto oculto el estado de las sesiones con persona del store (entrada pi-session-personas-gs.persona): proyecto, worktree, tarea, minutos sin avance, fase, y la pregunta pendiente con sus alternativas (o el defecto que la hace irresoluble); no pinta nada en la ventana. Uso: /session-state on|off.",
+			"Entrega como contexto oculto el estado de las sesiones vivas con persona del store (entrada pi-session-personas-gs.persona), una por worktree como máximo: proyecto, worktree, tarea, minutos sin avance, fase, y la pregunta pendiente con sus alternativas (o el defecto que la hace irresoluble); omite sesiones superadas y fantasmas, acota la salida y no repite el volcado cuando solo cambian los minutos. Uso: /session-state on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {
@@ -126,7 +148,8 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 				return
 			}
 			if (parsed.action === "on") {
-				announced = undefined
+				announcedKey = undefined
+				currentKey = undefined
 				await registry.start(COMMAND, ctx)
 				ctx.ui.notify(
 					`session-state activado (umbral ${minutes(thresholdMs)}, refresco cada ${seconds(intervalMs)}).`,

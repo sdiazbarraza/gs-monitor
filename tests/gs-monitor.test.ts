@@ -273,6 +273,7 @@ test("the aggregator registers one command, keeps every alias, and registers the
 			"on:before_agent_start",
 			"on:message_start",
 			"on:session_shutdown",
+			"on:session_start",
 			"on:turn_end",
 			"on:ui_prompt_end",
 			"on:ui_prompt_start",

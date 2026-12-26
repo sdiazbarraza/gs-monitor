@@ -22,6 +22,7 @@ export interface MonitorContext {
 	sessionManager?: {
 		getSessionDir?(): string
 		getCwd?(): string
+		getSessionId?(): string
 	}
 }
 

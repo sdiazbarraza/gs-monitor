@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import sessionState from "../extensions/session-state.ts"
-import { SESSIONS_DIR_ENV } from "../extensions/lib/sessions.ts"
+import { SESSION_SCAN_CACHE_TTL_MS, SESSIONS_DIR_ENV } from "../extensions/lib/sessions.ts"
 import type { MonitorTimers } from "../extensions/lib/monitor.ts"
 
 const NOW = new Date(2026, 11, 11, 15, 0, 30).getTime()
@@ -246,7 +246,7 @@ test("the extension registers one command and no tool surface", () => {
 	const pi = makePi()
 	sessionState(pi.api as never, { env: {}, timers: makeTimers().timers, now: () => NOW })
 	assert.deepEqual([...pi.commands.keys()], [KEY])
-	assert.deepEqual(pi.used, [`registerCommand:${KEY}`, "on:session_shutdown"])
+	assert.deepEqual(pi.used, ["on:session_start", `registerCommand:${KEY}`, "on:session_shutdown"])
 })
 
 test("`on` delivers every session of every project as hidden context, ignoring the current project folder and painting nothing", async () => {
@@ -318,13 +318,15 @@ test("the timer surfaces a question that appears after activation, with its alte
 		const ui = makeUI()
 		const timers = makeTimers()
 		const pi = makePi()
-		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: store.root }, timers: timers.timers, now: () => NOW })
+		let nowMs = NOW
+		sessionState(pi.api as never, { env: { [SESSIONS_DIR_ENV]: store.root }, timers: timers.timers, now: () => nowMs })
 		await pi.run(KEY, "on", makeContext(ui))
 		assert.equal(bodyOf(pi.sent.at(-1)?.message)[2], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
 
 		writeFileSync(path, `${readFileSync(path, "utf8").trimEnd()}\n${JSON.stringify({ ...(pendingChoice("call_1") as Record<string, unknown>), id: "e9", parentId: "e2" })}\n`)
 		const date = new Date(NOW - 8 * MIN)
 		utimesSync(path, date, date)
+		nowMs += SESSION_SCAN_CACHE_TTL_MS
 		await timers.tick()
 
 		assert.equal(ui.statuses.length, 0)
@@ -334,6 +336,39 @@ test("the timer surfaces a question that appears after activation, with its alte
 		assert.equal(bodyOf(updated)[2], "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
 		assert.match(bodyOf(updated)[3] ?? "", /· pendiente · 8 min sin avance ·/)
 		assert.match(bodyOf(updated)[4] ?? "", /^⇒ pregunta de 01a27171-0000-7000-8000-0000000000aa \(ask_user_choice\): ¿Aplico el cambio\? · alternativas: 1 Aplicar · 2 Cancelar$/)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("the session scan cache reuses the scan inside GS_MONITOR_SESSION_SCAN_TTL_MS and refreshes after it", async () => {
+	const store = makeStore()
+	try {
+		const path = store.write({ slug: ALFA, sessionId: "01a27171-0000-7000-8000-0000000000ac", ageMs: MIN, entries: [userMessage("aplicar")], persona: "ada" })
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		let nowMs = NOW
+		sessionState(pi.api as never, {
+			env: { [SESSIONS_DIR_ENV]: store.root, GS_MONITOR_SESSION_SCAN_TTL_MS: "1234" },
+			timers: timers.timers,
+			now: () => nowMs,
+		})
+		await pi.run(KEY, "on", makeContext(ui))
+		assert.equal(pi.sent.length, 1)
+
+		writeFileSync(path, `${readFileSync(path, "utf8").trimEnd()}\n${JSON.stringify({ ...(pendingChoice("call_1") as Record<string, unknown>), id: "e9", parentId: "e2" })}\n`)
+		const date = new Date(NOW - 8 * MIN)
+		utimesSync(path, date, date)
+		nowMs += 1233
+		await timers.tick()
+		assert.equal(pi.sent.length, 1, "inside the configured TTL the previous scan is reused")
+		assert.equal(bodyOf(pi.sent.at(-1)?.message)[2], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
+
+		nowMs += 1
+		await timers.tick()
+		assert.equal(pi.sent.length, 2)
+		assert.equal(bodyOf(pi.sent.at(-1)?.message)[2], "session-state · 1 sesión · pendientes 1 · defectos 0 · detenidas 0")
 	} finally {
 		cleanup(store)
 	}
@@ -486,6 +521,81 @@ test("a store with no persona session delivers one neutral hidden line and paint
 			"session-state · sin sesiones con persona · ninguna sesión del store tiene la entrada pi-session-personas-gs.persona",
 		)
 		assert.equal(bodyOf(message).length, 3)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("only sessions with a fresh live presence heartbeat are reported", async () => {
+	const store = makeStore()
+	const presenceRoot = mkdtempSync(join(tmpdir(), "gs-monitor-presence-"))
+	const { createHash } = await import("node:crypto")
+	const hashOf = (id: string): string => createHash("sha256").update(id).digest("hex")
+	const writePresence = (sessionId: string, heartbeat: number): void => {
+		const hash = hashOf(sessionId)
+		const base = `${hash}.incarnation`
+		writeFileSync(
+			join(presenceRoot, `${base}.header.json`),
+			JSON.stringify({ schema: 1, sessionHash: hash, incarnation: "incarnation", label: "Orquestador", heartbeat, generation: 1, counts: { running: 0, queued: 0, waiting: 0, finished: 0 }, digest: "d", unavailable: null }),
+		)
+		writeFileSync(
+			join(presenceRoot, `${base}.activity.json`),
+			JSON.stringify({ schema: 1, sessionHash: hash, incarnation: "incarnation", generation: 1, activity: { tasks: [] } }),
+		)
+	}
+	try {
+		const liveId = "01a27171-0000-7000-8000-0000000000a1"
+		const staleId = "01a27171-0000-7000-8000-0000000000a2"
+		store.write({ slug: ALFA, cwd: "/home/dona/Proyectos/alfa", sessionId: liveId, ageMs: 2 * MIN, persona: "ada", entries: [userMessage("sesión viva")] })
+		store.write({ slug: BETA, cwd: "/home/dona/Proyectos/beta", sessionId: staleId, ageMs: 30 * MIN, persona: "bob", entries: [userMessage("sesión muerta")] })
+		writePresence(liveId, NOW - 1000)
+		writePresence(staleId, NOW - 30 * MIN)
+
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		sessionState(pi.api as never, {
+			env: { [SESSIONS_DIR_ENV]: store.root, GS_MONITOR_PRESENCE_DIR: presenceRoot },
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		await pi.run(KEY, "on", makeContext(ui))
+
+		const sent = pi.sent.at(-1)?.message
+		const lines = bodyOf(sent).slice(2)
+		assert.equal(lines[0], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
+		assert.equal(lines.length, 2)
+		assert.match(lines[1] ?? "", /sesión viva/)
+		assert.equal(lines.some((line) => line.includes("sesión muerta")), false)
+	} finally {
+		cleanup(store)
+		rmSync(presenceRoot, { recursive: true, force: true })
+	}
+})
+
+test("an unchanged state is not delivered again when only the minutes advance", async () => {
+	const store = makeStore()
+	try {
+		store.write({ slug: ALFA, sessionId: "01a27171-0000-7000-8000-0000000000b1", ageMs: 2 * MIN, persona: "ada", entries: [userMessage("quieta")] })
+		let nowMs = NOW
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		sessionState(pi.api as never, {
+			env: { [SESSIONS_DIR_ENV]: store.root },
+			timers: timers.timers,
+			now: () => nowMs,
+		})
+		await pi.run(KEY, "on", makeContext(ui))
+		assert.equal(pi.sent.length, 1)
+
+		nowMs += MIN
+		await timers.tick()
+		assert.equal(pi.sent.length, 1, "minutes alone must not repeat the dump")
+
+		nowMs += 4 * MIN
+		await timers.tick()
+		assert.equal(pi.sent.length, 2, "a real phase change is still delivered")
 	} finally {
 		cleanup(store)
 	}

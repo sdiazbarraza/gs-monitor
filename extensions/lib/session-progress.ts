@@ -43,6 +43,7 @@ import { firstLine, sessionMessage } from "./monitor.ts"
 import { isRddConsent } from "./prompt-watch.ts"
 import type { SessionPhase, SessionState } from "./session-state.ts"
 import { resolveSessionsRoot } from "./sessions.ts"
+import { resolveWorkspaceStoreRoot } from "./workspace.ts"
 import type { SubagentTask } from "./subagent-tasks.ts"
 
 /** Record schema of one progress report. */
@@ -109,7 +110,7 @@ export function resolveProgressRoot(options: { env?: MonitorEnv; sessionsRoot?: 
 	const override = options.env?.[PROGRESS_DIR_ENV]?.trim()
 	if (override !== undefined && override.length > 0) return override
 	const sessionsRoot = options.sessionsRoot ?? resolveSessionsRoot({ env: options.env, homeDir: options.homeDir })
-	return join(sessionsRoot, ".gs-monitor", "progress")
+	return resolveWorkspaceStoreRoot({ env: options.env, sessionsRoot, kind: "progress", overrideEnv: PROGRESS_DIR_ENV })
 }
 
 /**
