@@ -92,6 +92,10 @@ export function createSessionScanCache<T>(options: SessionScanCacheOptions): Ses
 const HEADER_BYTES = 8 * 1024
 
 export const SESSIONS_DIR_ENV = "GS_MONITOR_SESSIONS_DIR"
+/** Override of Gentle Shell's presence directory (live session and task heartbeats). */
+export const PRESENCE_DIR_ENV = "GS_MONITOR_PRESENCE_DIR"
+/** A presence heartbeat older than this belongs to a dead process and is never live. */
+export const PRESENCE_STALE_MS = 2 * 60_000
 const DEFAULT_AGENT_DIR = ".gentle-shell"
 const PROJECT_DIR_PATTERN = /^--.*--$/
 
@@ -159,9 +163,90 @@ export function scanSessionActivity(root: string, options: ScanSessionOptions = 
 	return sessions.sort((left, right) => right.lastActivityMs - left.lastActivityMs)
 }
 
+
+
+export interface LivePresence {
+	/** Hashes (`sha256(sessionId)`) of sessions whose presence heartbeat is fresh. */
+	sessionHashes: Set<string>
+	/** Task ids a fresh presence record still tracks as `running`. */
+	runningTaskIds: Set<string>
+}
+
+export interface LivePresenceOptions {
+	nowMs?: number
+	staleMs?: number
+}
+
 /** `sha256(sessionId)`, the session hash Gentle Shell writes in its presence files. */
 export function presenceSessionHash(sessionId: string): string {
 	return createHash("sha256").update(sessionId).digest("hex")
+}
+
+/**
+ * The presence directory that tracks live sessions and their running tasks, or undefined when the store is a
+ * custom directory that has no presence sibling. `GS_MONITOR_PRESENCE_DIR` overrides it for tests and power users.
+ */
+export function resolvePresenceRoot(options: {
+	env?: MonitorEnv
+	homeDir?: string
+	sessionsRoot?: string
+}): string | undefined {
+	const override = options.env?.[PRESENCE_DIR_ENV]?.trim()
+	if (override !== undefined && override.length > 0) return resolve(override)
+	if (options.sessionsRoot !== undefined) {
+		if (basename(options.sessionsRoot) !== "sessions") return undefined
+		return join(dirname(options.sessionsRoot), "gentle-agents", "presence")
+	}
+	const home = options.homeDir?.trim() || options.env?.HOME?.trim() || homedir()
+	return join(home, DEFAULT_AGENT_DIR, "agent", "gentle-agents", "presence")
+}
+
+/**
+ * Reads Gentle Shell's presence directory: one `*.header.json` per incarnation with a heartbeat and a
+ * `*.activity.json` listing the tasks that incarnation still tracks. A missing directory means no presence
+ * information (the caller falls back to the store's own records); malformed individual files are skipped because
+ * presence is rewritten live by another process.
+ */
+export function readLivePresence(root: string, options: LivePresenceOptions = {}): LivePresence | undefined {
+	const nowMs = options.nowMs ?? Date.now()
+	const staleMs = options.staleMs ?? PRESENCE_STALE_MS
+	let names: string[]
+	try {
+		names = readdirSync(root)
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+		throw error
+	}
+	const sessionHashes = new Set<string>()
+	const runningTaskIds = new Set<string>()
+	for (const name of names.filter((entry) => entry.endsWith(".header.json")).sort()) {
+		let header: Record<string, unknown>
+		try {
+			header = JSON.parse(readFileSync(join(root, name), "utf8")) as Record<string, unknown>
+		} catch {
+			continue
+		}
+		const sessionHash = typeof header?.sessionHash === "string" ? header.sessionHash : undefined
+		const heartbeat = typeof header?.heartbeat === "number" ? header.heartbeat : undefined
+		if (sessionHash === undefined || heartbeat === undefined || !Number.isFinite(heartbeat)) continue
+		if (nowMs - heartbeat > staleMs) continue
+		sessionHashes.add(sessionHash)
+		const activityName = `${name.slice(0, -".header.json".length)}.activity.json`
+		let activity: Record<string, unknown>
+		try {
+			activity = JSON.parse(readFileSync(join(root, activityName), "utf8")) as Record<string, unknown>
+		} catch {
+			continue
+		}
+		const tasks = (activity?.activity as { tasks?: unknown } | undefined)?.tasks
+		if (!Array.isArray(tasks)) continue
+		for (const entry of tasks) {
+			const summary = (entry as { summary?: Record<string, unknown> } | null)?.summary
+			const id = typeof summary?.id === "string" ? summary.id : undefined
+			if (id !== undefined && id.length > 0 && summary?.status === "running") runningTaskIds.add(id)
+		}
+	}
+	return { sessionHashes, runningTaskIds }
 }
 
 /** The status line (count) plus one line per session (project and last-activity clock time). */

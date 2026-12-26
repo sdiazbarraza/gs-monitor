@@ -319,7 +319,8 @@ test("an ask with no options at all, or with blank labels, is a defect too", () 
 			entries: [assistantCall("call_bare", "ask_user_choice", { question: "¿Sí o no?" })],
 		})
 		store.write({
-			slug: ALFA,
+			slug: BETA,
+			cwd: "/home/dona/Proyectos/beta",
 			sessionId: "01a27171-0000-7000-8000-0000000000de",
 			file: "blank.jsonl",
 			ageMs: 9 * MIN,
@@ -664,5 +665,65 @@ test("with no persona session anywhere the report is exactly one neutral line", 
 	} finally {
 		cleanup(store)
 		cleanup(empty)
+	}
+})
+
+test("only the newest session of a worktree is reported, never a superseded ghost", () => {
+	const store = makeStore()
+	try {
+		store.write({
+			slug: ALFA,
+			file: "old.jsonl",
+			sessionId: "01a27171-0000-7000-8000-000000000001",
+			cwd: "/home/dona/Proyectos/alfa",
+			ageMs: 30 * MIN,
+			persona: "ada",
+			entries: [userMessage("old ghost task")],
+		})
+		store.write({
+			slug: ALFA,
+			file: "new.jsonl",
+			sessionId: "01a27171-0000-7000-8000-000000000002",
+			cwd: "/home/dona/Proyectos/alfa",
+			ageMs: 2 * MIN,
+			persona: "bob",
+			entries: [userMessage("current work")],
+		})
+
+		const report = lines(store)
+		assert.equal(report[0], "session-state · 1 sesión · pendientes 0 · defectos 0 · detenidas 0")
+		assert.equal(
+			report[1],
+			"persona bob · home-dona-Proyectos-alfa · current work · avanzando · 2 min sin avance · cwd /home/dona/Proyectos/alfa",
+		)
+		assert.equal(report.length, 2)
+		assert.equal(report.some((line) => line.includes("old ghost task")), false)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("the report is bounded when many live sessions exist and states how many were omitted", () => {
+	const store = makeStore()
+	try {
+		for (let index = 0; index < 8; index += 1) {
+			const suffix = String(index + 1)
+			store.write({
+				slug: `--home-dona-Proyectos-p${suffix}--`,
+				file: `p${suffix}.jsonl`,
+				sessionId: `01a27171-0000-7000-8000-00000000000${suffix}`,
+				cwd: `/home/dona/Proyectos/p${suffix}`,
+				ageMs: (index + 1) * MIN,
+				persona: "ada",
+				entries: [userMessage(`tarea ${suffix}`)],
+			})
+		}
+
+		const report = lines(store)
+		assert.match(report[0], /^session-state · 8 sesiones /)
+		assert.equal(report.length, 7)
+		assert.equal(report.at(-1), "… 3 sesiones más")
+	} finally {
+		cleanup(store)
 	}
 })
