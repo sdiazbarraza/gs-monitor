@@ -727,3 +727,67 @@ test("the report is bounded when many live sessions exist and states how many we
 		cleanup(store)
 	}
 })
+
+test("a live session that ended its turn with assistant text is waiting for input instead of advancing", () => {
+	const store = makeStore()
+	try {
+		store.write({
+			slug: ALFA,
+			ageMs: 30_000,
+			persona: "ada",
+			entries: [
+				userMessage("preguntar"),
+				{
+					type: "message",
+					timestamp: "2026-12-11T18:00:25.000Z",
+					message: { role: "assistant", content: [{ type: "text", text: "¿Aplico el cambio?" }] },
+				},
+			],
+		})
+
+		const scan = scanSessionStates(store.root, { nowMs: NOW })
+		assert.equal(scan.sessions[0]?.phase, "waiting")
+		assert.equal(scan.sessions[0]?.lastTurnText, "¿Aplico el cambio?")
+		assert.equal(
+			lines(store)[1],
+			"persona ada · home-dona-Proyectos-alfa · preguntar · esperando input · 0 min sin avance · cwd /home/dona/Proyectos/alfa",
+		)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("a tool-assisted turn waits only after its final assistant text; a tool result alone does not (S1)", () => {
+	const store = makeStore()
+	try {
+		store.write({
+			slug: ALFA,
+			file: "tool-then-text.jsonl",
+			sessionId: "01a27171-0000-7000-8000-0000000000e1",
+			ageMs: 30_000,
+			persona: "ada",
+			entries: [
+				userMessage("revisar"),
+				assistantCall("call_r", "read", {}),
+				toolResult("call_r"),
+				{ type: "message", timestamp: "2026-12-11T18:00:25.000Z", message: { role: "assistant", content: [{ type: "text", text: "¿Sigo con el cambio?" }] } },
+			],
+		})
+		store.write({
+			slug: BETA,
+			cwd: "/home/dona/Proyectos/beta",
+			file: "result-only.jsonl",
+			sessionId: "01a27171-0000-7000-8000-0000000000e2",
+			ageMs: 30_000,
+			persona: "bob",
+			entries: [userMessage("revisar"), assistantCall("call_s", "read", {}), toolResult("call_s")],
+		})
+		const scan = scanSessionStates(store.root, { nowMs: NOW })
+		const byId = new Map(scan.sessions.map((s) => [s.sessionId, s]))
+		assert.equal(byId.get("01a27171-0000-7000-8000-0000000000e1")?.phase, "waiting")
+		assert.equal(byId.get("01a27171-0000-7000-8000-0000000000e1")?.lastTurnText, "¿Sigo con el cambio?")
+		assert.equal(byId.get("01a27171-0000-7000-8000-0000000000e2")?.phase, "advancing")
+	} finally {
+		cleanup(store)
+	}
+})
