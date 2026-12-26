@@ -372,6 +372,119 @@ test("S3: reads, searches and non-delegable shell commands never block, even in 
 	}
 })
 
+// ---------------------------------------------------------------- S2: real mode source and fail-open
+
+test("S2: organic profile and unknown profile mode never block; env override can activate full-delegation", async () => {
+	const organic = {
+		kind: "gentle-pi.agent_model_profiles",
+		version: 1,
+		active: "current",
+		profiles: { current: { orchestrator: { model: "provider/model" } } },
+		workflow: { current: { orchestratorMode: "organic" } },
+	}
+	await withHarness({ profiles: organic }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		assert.equal(await harness.turnEnd(), undefined)
+		assert.equal(degradations(harness).length, 0)
+	})
+	await withHarness({ profiles: organic, extraEnv: { GENTLE_PI_ORCHESTRATOR_MODE: "full-delegation" } }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		injected(await harness.turnEnd())
+	})
+	await withHarness({ profiles: organic, extraEnv: { GENTLE_PI_ORCHESTRATOR_MODE: "not-a-mode" } }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		assert.equal(await harness.turnEnd(), undefined)
+	})
+})
+
+test("S2: the session profile binding selects the mode over the global active profile", async () => {
+	const profiles = {
+		kind: "gentle-pi.agent_model_profiles",
+		version: 1,
+		active: "organic",
+		profiles: {
+			organic: { orchestrator: { model: "provider/model" } },
+			full: { orchestrator: { model: "provider/model" } },
+		},
+		workflow: {
+			organic: { orchestratorMode: "organic" },
+			full: { orchestratorMode: "full-delegation" },
+		},
+	}
+	await withHarness({ profiles, sessionBinding: { profile: "full" } }, async (harness) => {
+		await harness.emitTool("edit", { path: "src/a.ts", edits: [] })
+		const content = String(injected(await harness.turnEnd()).content ?? "")
+		assert.match(content, /gentle-ai-worker/)
+	})
+})
+
+test("S6: an unreadable mode degrades to one no disponible line with the cause and lets the turn close", async () => {
+	await withHarness({ profiles: "{ esto no es json" }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		assert.equal(await harness.turnEnd(), undefined)
+		const line = degradations(harness).at(-1)?.message ?? ""
+		assert.match(line, /^session-monitor · no disponible: /)
+		assert.match(line, /profiles\.json|JSON|Unexpected/)
+	})
+})
+
+// ---------------------------------------------------------------- S5: live subagents vs continue
+
+test("S5: a live advancing subagent suppresses the block; idle non-finished children never block or order continue; finished children demand executable subagent_continue", async () => {
+	const idleAt = NOW - 10 * 60_000
+	await withHarness({ tasks: [{ id: "t-live", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		assert.equal(await harness.turnEnd(), undefined)
+	})
+	await withHarness({ tasks: [{ id: "t-idle", status: "running", lastActivityAt: idleAt }] }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		const result = (await harness.turnEnd()) as TurnEndResult | undefined
+		assert.notEqual(result?.continue, true)
+		const content = String(result?.entries?.at(-1)?.content ?? "")
+		assert.match(content, /subagent_send_message/)
+		assert.match(content, /urgent: true/)
+		assert.match(content, /t-idle/)
+		assert.doesNotMatch(content, /subagent_continue/)
+		assert.doesNotMatch(content, /subagent_run/)
+	})
+	await withHarness({ tasks: [{ id: "t-done", status: "completed", lastActivityAt: idleAt }] }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		const content = String(injected(await harness.turnEnd()).content ?? "")
+		assert.match(content, /subagent_continue/)
+		assert.match(content, /t-done/)
+		assert.doesNotMatch(content, /subagent_run/)
+	})
+})
+
+// ---------------------------------------------------------------- S6: store failures and unchanged turns
+
+test("S6: an unreadable task store degrades to no disponible and lets the turn close; a turn with no own writes is unchanged", async () => {
+	await withHarness(
+		{
+			writeTasksDir(tasks) {
+				writeFileSync(join(tasks, "broken.json"), "{ no es json")
+			},
+		},
+		async (harness) => {
+			await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+			assert.equal(await harness.turnEnd(), undefined)
+			const line = degradations(harness).at(-1)?.message ?? ""
+			assert.match(line, /^session-monitor · no disponible: /)
+			assert.match(line, /broken\.json|JSON|Unexpected/)
+		},
+	)
+	await withHarness({}, async (harness) => {
+		// S6: no delegable observations means the existing behavior is untouched and no mode read is reported.
+		assert.equal(await harness.turnEnd(), undefined)
+		assert.equal(degradations(harness).length, 0)
+	})
+	await withHarness({ extraEnv: { GENTLE_PI_AGENTS_CHILD: "1" } }, async (harness) => {
+		// Only an orchestrating session is guarded; a subagent child doing its own work is normal.
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		assert.equal(await harness.turnEnd(), undefined)
+	})
+})
+
 // ---------------------------------------------------------------- S3/S4: explicit classification and profile map
 
 test("S3/S4: tool classification and work-profile map are explicit and cover writes, tests, builds, containers and reads", async () => {
