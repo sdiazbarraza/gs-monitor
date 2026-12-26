@@ -45,9 +45,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { parseMonitorArgument } from "./lib/command.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
+import { defaultExec, type Exec } from "./lib/exec.ts"
+import { createHerdrActivityTracker, readHerdrSessions } from "./lib/herdr-socket.ts"
 import { createMonitor, type MonitorContext, type MonitorTimers } from "./lib/monitor.ts"
 import { monitorRegistry, type MonitorRegistry } from "./lib/registry.ts"
 import {
+	applyHerdrSessions,
 	createSessionStateReader,
 	formatSessionStateLines,
 	SESSION_STATE_INTERVAL_ENV,
@@ -72,6 +75,7 @@ export const HEADER = `[${COMMAND}]`
 
 export interface SessionStateDeps {
 	env?: MonitorEnv
+	exec?: Exec
 	timers?: MonitorTimers
 	now?: () => number
 	/** The registry `/gs-monitor` drives; defaults to the process-wide one. */
@@ -80,7 +84,9 @@ export interface SessionStateDeps {
 
 export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): void {
 	const env = deps.env ?? process.env
+	const exec = deps.exec ?? defaultExec
 	const now = deps.now ?? (() => Date.now())
+	const herdrActivity = createHerdrActivityTracker()
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSION_STATE_INTERVAL_MS)
 	const thresholdMs = readIntervalMs(env, STALL_ENV, SESSION_STATE_STALL_MS)
 	// One reader per activation: a file is parsed again only when it changed, and the whole scan is reused inside
@@ -102,15 +108,24 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 			const nowMs = now()
 			const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
 			const scope = workspaceSessionScope({ env, sessionsRoot })
+			const herdr = await readHerdrSessions({ env, exec, cwd: ctx.cwd })
 			const rawScan = reader.scan(sessionsRoot, {
 				nowMs,
 				thresholdMs,
-				sessionIds: workspaceSessionFilterIds(scope, ctx.sessionManager?.getSessionId?.()),
+				sessionIds: herdr.status === "ok" ? undefined : workspaceSessionFilterIds(scope, ctx.sessionManager?.getSessionId?.()),
 			})
-			const scan = { sessions: rawScan.sessions, failures: [...rawScan.failures, ...scope.failures] }
+			const applied = applyHerdrSessions({ herdr, storeScan: rawScan, nowMs, thresholdMs, activity: herdrActivity })
+			const failures = [...applied.scan.failures, ...scope.failures]
+			if (applied.failure !== undefined) failures.push(applied.failure)
+			const scan = { sessions: applied.scan.sessions, failures }
 			const presenceRoot = resolvePresenceRoot({ env, homeDir: env.HOME, sessionsRoot })
 			const presence = presenceRoot === undefined ? undefined : readLivePresence(presenceRoot, { nowMs })
-			const options = { nowMs, thresholdMs, command: COMMAND, liveSessionHashes: presence?.sessionHashes }
+			const options = {
+				nowMs,
+				thresholdMs,
+				command: COMMAND,
+				liveSessionHashes: applied.herdrActive ? undefined : presence?.sessionHashes,
+			}
 			currentKey = sessionStateReportKey(scan, options)
 			return formatSessionStateLines(scan, options)
 		},
