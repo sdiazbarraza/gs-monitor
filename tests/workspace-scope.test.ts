@@ -290,3 +290,224 @@ test("workspace roots derive under workspaces/<id>/<kind>, overrides win and no 
 	assert.equal(resolvePrNoticeRoot({ env: {}, sessionsRoot: root }), join(root, ".gs-monitor", "notices", "prs"))
 })
 
+test("the session registers its workspace on session_start even when no monitor is activated", async () => {
+	const store = makeStore()
+	try {
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		sessionState(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, HERDR_WORKSPACE_ID: "ws-alfa" },
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		const ctx = makeContext(ui, {
+			sessionId: "sesion-1",
+			cwd: "/home/dona/Proyectos/alfa",
+			sessionDir: join(store.sessions, ALFA),
+		})
+		await pi.emit("session_start", { reason: "startup" }, ctx)
+
+		const file = join(store.sessions, ".gs-monitor", "workspaces", "ws-alfa", "sessions", "sesion-1.json")
+		assert.equal(existsSync(file), true)
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+			sessionId: "sesion-1",
+			cwd: "/home/dona/Proyectos/alfa",
+			workspace: "ws-alfa",
+		})
+		assert.equal(timers.list.length, 0, "registration happens with every monitor off")
+
+		const piPlain = makePi()
+		const plainBase = mkdtempSync(join(tmpdir(), "gs-monitor-workspace-plain-"))
+		try {
+			const plainRoot = join(plainBase, "sessions")
+			mkdirSync(plainRoot, { recursive: true })
+			sessionState(piPlain.api as never, {
+				env: { GS_MONITOR_SESSIONS_DIR: plainRoot },
+				timers: makeTimers().timers,
+				now: () => NOW,
+			})
+			await piPlain.emit("session_start", { reason: "startup" }, makeContext(makeUI(), { sessionId: "sesion-2" }))
+			assert.equal(existsSync(join(plainRoot, ".gs-monitor")), false, "no workspace means no registry at all")
+		} finally {
+			rmSync(plainBase, { recursive: true, force: true })
+		}
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("session-state lists only the sessions of its own workspace and leaves the session store unchanged", async () => {
+	const store = makeStore()
+	try {
+		const fileA = store.writeSession({ sessionId: "session-a", cwd: "/home/dona/Proyectos/alfa", persona: "ada" })
+		const fileB = store.writeSession({ sessionId: "session-b", cwd: "/home/dona/Proyectos/beta", persona: "polar" })
+		store.writeRegistry("ws-alfa", "session-a", "/home/dona/Proyectos/alfa")
+		const before = [fileA, fileB].map((file) => ({ text: readFileSync(file, "utf8"), mtimeMs: statSync(file).mtimeMs }))
+
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		sessionState(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, HERDR_WORKSPACE_ID: "ws-alfa" },
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		await pi.run("session-state", "on", makeContext(ui))
+		const content = String(pi.sent.at(-1)?.message.content ?? "")
+		assert.match(content, /persona ada/)
+		assert.doesNotMatch(content, /persona polar/)
+		assert.equal(timers.live().length, 1)
+
+		assert.deepEqual([fileA, fileB].map((file) => ({ text: readFileSync(file, "utf8"), mtimeMs: statSync(file).mtimeMs })), before)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("two herdr workspaces write progress to different roots and only read their own sessions", async () => {
+	const store = makeStore()
+	try {
+		const fileOrchA = store.writeSession({ sessionId: ORCH_A, cwd: "/home/dona/Proyectos/alfa", persona: "orquestador" })
+		const fileChildA = store.writeSession({ sessionId: CHILD_A, cwd: "/home/dona/Proyectos/alfa-wt-a", persona: "ada" })
+		const fileOrchB = store.writeSession({ sessionId: ORCH_B, cwd: "/home/dona/Proyectos/beta", persona: "orquestador" })
+		const fileChildB = store.writeSession({ sessionId: CHILD_B, cwd: "/home/dona/Proyectos/beta-wt-b", persona: "polar" })
+		const taskA = store.writeTask({
+			id: "task-a",
+			parentSessionId: ORCH_A,
+			sessionPath: fileChildA,
+			cwd: "/home/dona/Proyectos/alfa-wt-a",
+		})
+		const taskB = store.writeTask({
+			id: "task-b",
+			parentSessionId: ORCH_B,
+			sessionPath: fileChildB,
+			cwd: "/home/dona/Proyectos/beta-wt-b",
+		})
+		store.writeRegistry("ws-alfa", ORCH_A, "/home/dona/Proyectos/alfa")
+		store.writeRegistry("ws-alfa", CHILD_A, "/home/dona/Proyectos/alfa-wt-a")
+		store.writeRegistry("ws-beta", ORCH_B, "/home/dona/Proyectos/beta")
+		store.writeRegistry("ws-beta", CHILD_B, "/home/dona/Proyectos/beta-wt-b")
+		const gentleStores = [fileOrchA, fileChildA, fileOrchB, fileChildB, taskA, taskB]
+		const before = gentleStores.map((file) => ({ text: readFileSync(file, "utf8"), mtimeMs: statSync(file).mtimeMs }))
+
+		const runWorkspace = async (workspace: string) => {
+			const ui = makeUI()
+			const timers = makeTimers()
+			const pi = makePi()
+			sessionMonitor(pi.api as never, {
+				env: {
+					GS_MONITOR_SESSIONS_DIR: store.sessions,
+					GS_MONITOR_SUBAGENT_TASKS_DIR: store.tasks,
+					HERDR_WORKSPACE_ID: workspace,
+				},
+				exec: failingExec(),
+				timers: timers.timers,
+				now: () => NOW,
+				sleep: async () => {},
+			})
+			const ctx = makeContext(ui, { sessionId: ORCH_A, cwd: "/home/dona/Proyectos/alfa" })
+			await pi.run("session-monitor", "on", ctx)
+			await pi.emit("session_shutdown", { reason: "quit" }, ctx)
+		}
+
+		await runWorkspace("ws-alfa")
+		await runWorkspace("ws-beta")
+
+		const progressA = join(store.sessions, ".gs-monitor", "workspaces", "ws-alfa", "progress")
+		const progressB = join(store.sessions, ".gs-monitor", "workspaces", "ws-beta", "progress")
+		assert.equal(existsSync(join(progressA, `${CHILD_A}.json`)), true, "workspace alfa writes its delegated progress")
+		assert.equal(existsSync(join(progressA, `${CHILD_B}.json`)), false, "workspace alfa never writes beta's progress")
+		assert.equal(existsSync(join(progressB, `${CHILD_B}.json`)), true, "workspace beta writes its delegated progress")
+		assert.equal(existsSync(join(progressB, `${CHILD_A}.json`)), false, "workspace beta never writes alfa's progress")
+		assert.equal(existsSync(join(store.sessions, ".gs-monitor", "progress")), false, "no shared global progress root is used")
+		assert.deepEqual(
+			gentleStores.map((file) => ({ text: readFileSync(file, "utf8"), mtimeMs: statSync(file).mtimeMs })),
+			before,
+			"Gentle Shell session and task stores stay read-only",
+		)
+		assert.ok(fileOrchA && fileOrchB, "sessions exist")
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("subagent-watch only lists tasks of its own workspace and leaves the task store unchanged", async () => {
+	const store = makeStore()
+	try {
+		store.writeRegistry("ws-alfa", ORCH_A, "/home/dona/Proyectos/alfa")
+		const taskA = store.writeTask({
+			id: "task-a",
+			parentSessionId: ORCH_A,
+			sessionPath: "/tmp/child-a.jsonl",
+			cwd: "/home/dona/Proyectos/alfa",
+		})
+		const taskB = store.writeTask({
+			id: "task-b",
+			parentSessionId: ORCH_B,
+			sessionPath: "/tmp/child-b.jsonl",
+			cwd: "/home/dona/Proyectos/beta",
+		})
+		const before = [taskA, taskB].map((file) => ({ text: readFileSync(file, "utf8"), mtimeMs: statSync(file).mtimeMs }))
+
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		subagentWatch(pi.api as never, {
+			env: {
+				GS_MONITOR_SESSIONS_DIR: store.sessions,
+				GS_MONITOR_SUBAGENT_TASKS_DIR: store.tasks,
+				HERDR_WORKSPACE_ID: "ws-alfa",
+			},
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		await pi.run("subagent-watch", "on", makeContext(ui))
+		const content = String(pi.sent.at(-1)?.message.content ?? "")
+		assert.match(content, /task-a/)
+		assert.doesNotMatch(content, /task-b/)
+		assert.equal(timers.live().length, 1)
+		assert.deepEqual([taskA, taskB].map((file) => ({ text: readFileSync(file, "utf8"), mtimeMs: statSync(file).mtimeMs })), before)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("a corrupt workspace registry degrades to a no disponible line and never breaks the session", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: "session-a", cwd: "/home/dona/Proyectos/alfa", persona: "ada" })
+		store.writeRegistry("ws-alfa", "session-a", "/home/dona/Proyectos/alfa")
+		const registryDir = join(store.sessions, ".gs-monitor", "workspaces", "ws-alfa", "sessions")
+		writeFileSync(join(registryDir, "broken.json"), '{"sessionId": ')
+
+		const env = { GS_MONITOR_SESSIONS_DIR: store.sessions, HERDR_WORKSPACE_ID: "ws-alfa" }
+
+		const uiState = makeUI()
+		const timersState = makeTimers()
+		const piState = makePi()
+		sessionState(piState.api as never, { env, timers: timersState.timers, now: () => NOW })
+		await piState.run("session-state", "on", makeContext(uiState))
+		const stateContent = String(piState.sent.at(-1)?.message.content ?? "")
+		assert.match(stateContent, /session-state · no disponible: .*broken\.json/)
+		assert.match(stateContent, /persona ada/, "the readable registry record is still used")
+		assert.equal(timersState.live().length, 1)
+
+		const uiMonitor = makeUI()
+		const timersMonitor = makeTimers()
+		const piMonitor = makePi()
+		sessionMonitor(piMonitor.api as never, {
+			env: { ...env, GS_MONITOR_SUBAGENT_TASKS_DIR: store.tasks },
+			exec: failingExec(),
+			timers: timersMonitor.timers,
+			now: () => NOW,
+			sleep: async () => {},
+		})
+		await piMonitor.run("session-monitor", "on", makeContext(uiMonitor))
+		assert.match(uiMonitor.lastStatus("session-monitor") ?? "", /^session-monitor · no disponible: .*broken\.json/)
+		assert.equal(timersMonitor.live().length, 1)
+	} finally {
+		cleanup(store)
+	}
+})
+
