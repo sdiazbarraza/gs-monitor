@@ -2127,6 +2127,153 @@ test("an expired lease of a newer session produces no phantom relaunch closure (
 	}
 })
 
+test("idle state comes from session activity, not a stale advancing progress record: quiet past the threshold produces a pending notice", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "tarea en worktree",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 10_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const progressPath = join(store.progress, `${CHILD}.json`)
+		const stale = JSON.parse(readFileSync(progressPath, "utf8")) as { phase?: string; minutes?: number }
+		assert.equal(stale.phase, "advancing")
+		assert.equal(stale.minutes, 0)
+
+		// The file does not move again: the monitor keeps ticking while the session goes quiet past the 5-min threshold.
+		for (let elapsed = 30_000; elapsed <= 360_000; elapsed += 30_000) {
+			harness.clock.now = NOW + elapsed
+			await harness.timers.tick()
+		}
+
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(existsSync(noticePath), true, "expected a pending notice from the session activity clock")
+		const record = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.equal(record.phase, "idle")
+		assert.ok(Number(record.minutes) >= 6, `expected minutes from last activity, got ${String(record.minutes)}`)
+		assert.equal(record.persona, "polar")
+		assert.equal(record.tab, WORKTREE_ROOT)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("fresh session activity produces no pending notice even while the stored progress record still reads advancing", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "tarea activa",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 10_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const progressPath = join(store.progress, `${CHILD}.json`)
+		const stale = JSON.parse(readFileSync(progressPath, "utf8")) as { phase?: string; minutes?: number }
+		assert.equal(stale.phase, "advancing")
+		assert.equal(stale.minutes, 0)
+
+		// The session is still active at the later tick (its file moved within the threshold).
+		const active = new Date(NOW + 330_000)
+		utimesSync(file, active, active)
+		harness.clock.now = NOW + 360_000
+		await harness.timers.tick()
+
+		// S8: a working delegated session may carry a progress heartbeat, never an idle/stuck notice.
+		if (existsSync(noticeLogPath(store, CHILD))) {
+			const notice = readNoticeLatest(noticeLogPath(store, CHILD)) as { kind?: string; phase?: string }
+			assert.equal(notice.kind, "heartbeat", "fresh activity must not produce an idle notice")
+			assert.notEqual(notice.phase, "idle")
+		}
+		const current = JSON.parse(readFileSync(progressPath, "utf8")) as { phase?: string; minutes?: number }
+		assert.equal(current.phase, "advancing")
+		assert.equal(current.minutes, 0)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice stays pending and keeps re-injecting across lease TTLs while the session remains idle", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "tarea quieta",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store)
+		const noticePath = noticeLogPath(store, CHILD)
+		assert.equal(existsSync(noticePath), true)
+
+		for (let elapsed = 30_000; elapsed <= 180_000; elapsed += 30_000) {
+			harness.clock.now = NOW + elapsed
+			await harness.timers.tick()
+		}
+		assert.equal(readNoticeLatest(noticePath).status, "pending", "an idle session must not lose its pending notice to lease expiry")
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const reminder = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string } }
+			| undefined
+		assert.equal(reminder?.message?.customType, NOTICE_MESSAGE_TYPE)
+		assert.match(String(reminder?.message?.content ?? ""), /aviso PENDIENTE/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a live idle session whose lease expired is revived by its fresh presence heartbeat and gets a pending notice", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		mkdirSync(join(store.notices, ".leases"), { recursive: true })
+		writeFileSync(
+			join(store.notices, ".leases", `${CHILD}.json`),
+			JSON.stringify({
+				schema: "gs-monitor.session-lease/v1",
+				sessionId: CHILD,
+				heartbeatAtMs: NOW - 100_000,
+				ttlMs: 60_000,
+				expiresAtMs: NOW - 40_000,
+			}),
+		)
+		const presence = join(store.base, "presence")
+		mkdirSync(presence, { recursive: true })
+		writeFileSync(
+			join(presence, "live.header.json"),
+			JSON.stringify({ sessionHash: presenceSessionHash(CHILD), heartbeat: NOW }),
+		)
+
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_PRESENCE_DIR: presence } })
+		assert.equal(existsSync(noticeLogPath(store, CHILD)), true, "a presence-live idle session must get its pending notice")
+		assert.equal(readNoticeLatest(noticeLogPath(store, CHILD)).status, "pending")
+		await harness.timers.tick()
+		assert.equal(readNoticeLatest(noticeLogPath(store, CHILD)).status, "pending")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 test("a stale reconciliation cannot republish a notice already closed by a decision (S16)", async () => {
 	const store = makeStore()
 	try {

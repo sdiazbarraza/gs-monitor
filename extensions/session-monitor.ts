@@ -403,9 +403,10 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		},
 	})
 
-	/** Renews the lease heartbeats this monitor owns and those of sessions that moved (S15). */
+	/** Renews the lease heartbeats this monitor owns, those of presence-live sessions and those still unexpired (S15). */
 	function touchObservedLeases(scan: SessionStateScan, own: string | undefined, nowMs: number, lines: string[]): void {
 		try {
+			const presence = presenceRoot === undefined ? undefined : readLivePresence(presenceRoot, { nowMs })
 			const observedIds = new Set(scan.sessions.map((session) => session.sessionId))
 			if (own !== undefined) observedIds.add(own)
 			pruneExpiredSessionLeases(noticeRoot, observedIds, nowMs)
@@ -416,11 +417,25 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				const previous = observedActivity.get(id)
 				const activityChanged = previous !== undefined && previous !== session.lastActivityMs
 				const stuck = session.phase === "idle" || session.phase === "stalled"
+				// S1: a session blocked on an open question also needs a notice, so a live lease keeps its heartbeat while
+				// it waits for the answer.
+				const blocked = session.phase === "pending" || session.phase === "defect"
+				const needsNotice = stuck || blocked
 				const fresh = nowMs - session.lastActivityMs <= leaseTtlMs
-				// An expired lease is never revived by observation alone (R1-002/R3-002): only its own monitor, a real
-				// activity change, or a first-time lease for a session that is fresh or needs a stuck notice renews it.
+				const presenceLive = presence?.sessionHashes.has(presenceSessionHash(id)) === true
+				// With Gentle Shell's presence store available, a fresh presence heartbeat is real process liveness and
+				// keeps the lease alive even when it had expired while the session was quiet; a session absent from
+				// presence is a ghost and never gets its lease revived. Without presence, a still-unexpired lease is
+				// renewed while the session stays observed, so a quiet session survives the stall threshold. An expired
+				// lease is never revived by observation alone (R1-002/R3-002): only its own monitor, a real activity change,
+				// presence liveness, or a first-time lease for a session that is fresh or needs a notice (stuck or blocked
+				// on an open question, S1) renews it.
 				const shouldHeartbeat =
-					id === own || activityChanged || (lease === undefined && (stuck || fresh))
+					id === own ||
+					activityChanged ||
+					(presence !== undefined
+						? presenceLive || (lease === undefined && fresh)
+						: isLeaseLive(lease, nowMs) || (lease === undefined && (needsNotice || fresh)))
 				if (shouldHeartbeat) {
 					heartbeatSessionLease(noticeRoot, id, nowMs, leaseTtlMs)
 					observedActivity.set(id, session.lastActivityMs)
@@ -447,8 +462,6 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	): Promise<void> {
 		touchObservedLeases(scan, own, nowMs, lines)
 		const routingLive = liveRoutingIds(scan.sessions, own, nowMs, noticeRoot)
-		const candidates: NoticeCandidate[] = []
-		const heartbeatBucket = Math.floor(nowMs / heartbeatMs) * heartbeatMs
 		// S1: an open blocking prompt makes its session blocked even when the session file kept no ask call open.
 		const openPrompts = new Map<string, PromptAnnouncement>()
 		try {
@@ -458,6 +471,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		} catch {
 			// An unreadable prompt store degrades through the delivery path; it never stops the notice reconciliation.
 		}
+		const candidates: NoticeCandidate[] = []
+		const heartbeatBucket = Math.floor(nowMs / heartbeatMs) * heartbeatMs
 		for (const session of scan.sessions) {
 			const promptAnnouncement = openPrompts.get(session.sessionId)
 			const blocked = session.phase === "pending" || session.phase === "defect" || promptAnnouncement !== undefined
