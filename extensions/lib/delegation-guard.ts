@@ -187,6 +187,244 @@ export function observeToolEvent(
 	if (classification.command !== undefined) observation.command = classification.command
 	return observation
 }
+
+// ---------------------------------------------------------------- profile/mode source
+
+/**
+ * The gentle-pi config home, matching `resolveGentlePiConfigHome` in Gentle Shell: a bundled prefix's derived
+ * `<prefix>/config/gentle-ai`, then `GENTLE_PI_CONFIG_HOME`, then the launcher marker `GENTLE_SHELL_CONFIG_HOME`,
+ * then `~/.pi/gentle-ai`.
+ */
+export function resolveGentleAiConfigHome(options: { env?: MonitorEnv; homeDir?: string } = {}): string {
+	const env = options.env ?? process.env
+	const home = options.homeDir?.trim() || env.HOME?.trim() || homedir()
+	const prefix = env.GENTLE_SHELL_PREFIX?.trim()
+	if (prefix !== undefined && prefix.length > 0 && isAbsolute(prefix)) {
+		const bundled = join(prefix, "config", "gentle-ai")
+		if (existsSync(join(prefix, "versions")) || existsSync(bundled)) return bundled
+	}
+	const explicit = env.GENTLE_PI_CONFIG_HOME?.trim()
+	if (explicit !== undefined && explicit.length > 0) return explicit
+	const marker = env.GENTLE_SHELL_CONFIG_HOME?.trim()
+	if (marker !== undefined && marker.length > 0 && isAbsolute(marker)) return marker
+	return join(home, ".pi", "gentle-ai")
+}
+
+function readProfilesFile(path: string): ProfilesRead {
+	if (!existsSync(path)) return { status: "missing" }
+	let parsed: unknown
+	try {
+		parsed = JSON.parse(readFileSync(path, "utf8"))
+	} catch (error) {
+		return { status: "invalid", cause: `no se pudo leer ${basename(path)}: ${causeOf(error)}` }
+	}
+	if (!isRecord(parsed)) return { status: "invalid", cause: `${basename(path)} no es un objeto JSON` }
+	const rawProfiles = parsed.profiles
+	if (!isRecord(rawProfiles)) return { status: "invalid", cause: `${basename(path)} no tiene profiles` }
+	const workflow = isRecord(parsed.workflow) ? parsed.workflow : {}
+	return {
+		status: "valid",
+		file: { profiles: rawProfiles, workflow, ...(textOf(parsed.active) === undefined ? {} : { active: textOf(parsed.active) }) },
+		rawProfiles: rawProfiles,
+	}
+}
+
+type ProfileChoice =
+	| { status: "none" }
+	| { status: "no-profile" }
+	| { status: "named"; name: string; origin: "user" | "inherited" }
+	| { status: "failure"; cause: string }
+
+/** Reads the newest session-profile family entry on the session file's active branch. */
+function readSessionProfileChoice(file: string | undefined): ProfileChoice {
+	if (file === undefined || file.length === 0) return { status: "none" }
+	if (!existsSync(file)) return { status: "none" }
+	let text: string
+	try {
+		text = readFileSync(file, "utf8")
+	} catch (error) {
+		return { status: "failure", cause: `no se pudo leer el archivo de sesión: ${causeOf(error)}` }
+	}
+	const lines = text.split("\n")
+	let lastNonEmpty = -1
+	for (let index = 0; index < lines.length; index += 1) {
+		if (lines[index].trim().length > 0) lastNonEmpty = index
+	}
+	const entries: Record<string, unknown>[] = []
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index].trim()
+		if (line.length === 0) continue
+		try {
+			const parsed = JSON.parse(line) as unknown
+			if (isRecord(parsed)) entries.push(parsed)
+		} catch (error) {
+			// A live-appended file can end with a torn line before its trailing newline; tolerate only that line.
+			if (index === lastNonEmpty) continue
+			return { status: "failure", cause: `archivo de sesión ilegible: ${causeOf(error)}` }
+		}
+	}
+	if (entries.length === 0) return { status: "none" }
+	const parentOf = new Map<string, string | undefined>()
+	let leaf: string | undefined
+	for (const entry of entries) {
+		const id = typeof entry.id === "string" ? entry.id : undefined
+		if (id === undefined) continue
+		parentOf.set(id, typeof entry.parentId === "string" ? entry.parentId : undefined)
+		leaf = id
+	}
+	const active = new Set<string>()
+	for (let id = leaf; id !== undefined && !active.has(id); id = parentOf.get(id)) active.add(id)
+	let newest: Record<string, unknown> | undefined
+	for (const entry of entries) {
+		const id = typeof entry.id === "string" ? entry.id : undefined
+		if (id !== undefined && !active.has(id)) continue
+		if (entry.type !== "custom" || typeof entry.customType !== "string") continue
+		if (!entry.customType.startsWith("gentle-pi.session-profile/")) continue
+		newest = entry
+	}
+	if (newest === undefined) return { status: "none" }
+	if (newest.customType !== "gentle-pi.session-profile/v1") {
+		return { status: "failure", cause: `perfil de sesión no soportado: ${String(newest.customType)}` }
+	}
+	const data = isRecord(newest.data) ? newest.data : undefined
+	if (data === undefined) return { status: "failure", cause: "entrada de perfil de sesión ilegible" }
+	if (data.kind === "clear") {
+		return data.startup === "none" ? { status: "no-profile" } : { status: "none" }
+	}
+	if (data.kind !== "bind") return { status: "failure", cause: "entrada de perfil de sesión ilegible" }
+	const name = textOf(data.name)
+	const origin = data.origin
+	if (name === undefined || (origin !== "user" && origin !== "local" && origin !== "repo" && origin !== "global")) {
+		return { status: "failure", cause: "entrada de perfil de sesión ilegible" }
+	}
+	return origin === "user" ? { status: "named", name, origin: "user" } : { status: "named", name, origin: "inherited" }
+}
+
+interface GitIdentity {
+	root: string
+	commonDir?: string
+}
+
+function findGitIdentity(cwd: string | undefined): GitIdentity | undefined {
+	if (cwd === undefined || cwd.length === 0) return undefined
+	let dir = resolve(cwd)
+	for (;;) {
+		const dotGit = join(dir, ".git")
+		if (existsSync(dotGit)) {
+			let isDir = false
+			try {
+				isDir = statSync(dotGit).isDirectory()
+			} catch {
+				isDir = false
+			}
+			if (isDir) return { root: dir, commonDir: dotGit }
+			try {
+				const content = readFileSync(dotGit, "utf8").trim()
+				const match = /^gitdir:\s*(.+)$/i.exec(content)
+				if (match !== null) {
+					const gitDir = resolve(dir, match[1]!.trim())
+					const commonFile = join(gitDir, "commondir")
+					if (existsSync(commonFile)) {
+						const common = readFileSync(commonFile, "utf8").trim()
+						return { root: dir, commonDir: resolve(gitDir, common) }
+					}
+					return { root: dir, commonDir: gitDir }
+				}
+			} catch {
+				// An unreadable .git marker leaves the root known but no pin path.
+			}
+			return { root: dir }
+		}
+		const parent = dirname(dir)
+		if (parent === dir) return undefined
+		dir = parent
+	}
+}
+
+function readPinProfile(path: string, profiles: Record<string, unknown>): string | undefined {
+	if (!existsSync(path)) return undefined
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown
+		if (!isRecord(parsed)) return undefined
+		if (parsed.kind !== "gentle-pi.agent_model_profile_pin" || parsed.version !== 1) return undefined
+		const profile = textOf(parsed.profile)
+		if (profile === undefined || !Object.prototype.hasOwnProperty.call(profiles, profile)) return undefined
+		return profile
+	} catch {
+		return undefined
+	}
+}
+
+function resolveSharedProfileName(
+	profiles: Record<string, unknown>,
+	options: { cwd?: string; configHome: string },
+): { name?: string; failure?: string } {
+	const identity = findGitIdentity(options.cwd)
+	if (identity?.commonDir !== undefined) {
+		const local = readPinProfile(join(identity.commonDir, "gentle-ai", "profile-pin.json"), profiles)
+		if (local !== undefined) return { name: local }
+	}
+	if (identity !== undefined) {
+		const repo = readPinProfile(join(identity.root, ".pi", "gentle-ai", "profile.json"), profiles)
+		if (repo !== undefined) return { name: repo }
+	} else if (options.cwd !== undefined && options.cwd.length > 0) {
+		const repo = readPinProfile(join(options.cwd, ".pi", "gentle-ai", "profile.json"), profiles)
+		if (repo !== undefined) return { name: repo }
+	}
+	const store = readProfilesFile(join(options.configHome, "profiles.json"))
+	if (store.status === "valid") {
+		const active = store.file.active
+		if (active !== undefined && Object.prototype.hasOwnProperty.call(profiles, active)) return { name: active }
+	}
+	return {}
+}
+
+/**
+ * Resolves the active orchestrator mode from Gentle Shell's real source. Never throws: an unreadable or malformed
+ * profile/session source returns `available: false` with its cause so the caller degrades and lets the turn close
+ * (S2/S6). A missing profile store without a bound profile means no profile, which resolves to today's `organic`.
+ */
+export function resolveOrchestratorMode(options: {
+	env?: MonitorEnv
+	cwd?: string
+	sessionId?: string
+	sessionFile?: string
+	homeDir?: string
+} = {}): OrchestratorModeResolution {
+	const env = options.env ?? process.env
+	const envMode = env[ORCHESTRATOR_MODE_ENV]
+	if (envMode === "organic" || envMode === "full-delegation") {
+		return { available: true, mode: envMode, source: "environment" }
+	}
+	const configHome = resolveGentleAiConfigHome({ env, ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }) })
+	const choice = readSessionProfileChoice(options.sessionFile)
+	if (choice.status === "failure") return { available: false, cause: choice.cause }
+	if (choice.status === "no-profile") return { available: true, mode: "organic", source: "default" }
+	let profileName: string | undefined
+	if (choice.status === "named") {
+		if (choice.origin === "user" || env[PROFILE_FOLLOW_ENV] !== "1") {
+			profileName = choice.name
+		}
+	}
+	const store = readProfilesFile(join(configHome, "profiles.json"))
+	if (store.status === "invalid") return { available: false, cause: store.cause }
+	if (store.status === "missing") {
+		if (profileName !== undefined) {
+			return { available: false, cause: `no se pudo leer profiles.json: no existe en ${configHome}` }
+		}
+		return { available: true, mode: "organic", source: "default" }
+	}
+	if (profileName === undefined) {
+		const shared = resolveSharedProfileName(store.file.profiles, { ...(options.cwd === undefined ? {} : { cwd: options.cwd }), configHome })
+		profileName = shared.name
+	}
+	if (profileName === undefined) return { available: true, mode: "organic", source: "default" }
+	const workflow = store.file.workflow[profileName]
+	const rawMode = isRecord(workflow) ? workflow.orchestratorMode : undefined
+	const mode: OrchestratorMode = rawMode === "full-delegation" ? "full-delegation" : "organic"
+	return { available: true, mode, source: "session_profile", profileName }
+}
+
 // ---------------------------------------------------------------- obligation formatting
 
 export interface DelegationGuardDecision {
