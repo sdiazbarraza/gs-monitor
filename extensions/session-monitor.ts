@@ -363,7 +363,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				scan = reader.scan(sessionsRoot, {
 					nowMs,
 					thresholdMs,
-					sessionIds: herdr.status === "ok" ? undefined : workspaceSessionFilterIds(scope, own),
+					sessionIds: workspaceSessionFilterIds(scope, own),
 				})
 			} catch (error) {
 				return [degradedLine(COMMAND, errorCause(error))]
@@ -655,7 +655,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		const storeScan = reader.scan(sessionsRoot, {
 			nowMs,
 			thresholdMs,
-			sessionIds: herdr.status === "ok" ? undefined : workspaceSessionFilterIds(scope, own),
+			sessionIds: workspaceSessionFilterIds(scope, own),
 		})
 		const applied = applyHerdrSessions({ herdr, storeScan, nowMs, thresholdMs, activity: herdrActivity })
 		if (applied.failure !== undefined) lines.push(degradedLine(COMMAND, `${applied.failure.scope}: ${applied.failure.cause}`))

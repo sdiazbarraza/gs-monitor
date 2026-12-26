@@ -70,17 +70,38 @@ export function herdrWorkspaceId(env?: MonitorEnv): string | undefined {
 /** `herdr api snapshot`: the snapshot carries `agents` and `panes`; fields are merged per `pane_id`. */
 export function parseHerdrSnapshot(stdout: string): HerdrPaneSession[] {
 	const payload = parseEnvelope(stdout)
-	const snapshot = recordOf(payload.snapshot ?? payload)
-	const agents = arrayOf(snapshot.agents)
-	const panes = arrayOf(snapshot.panes)
-	return mergePanes(panes, agents)
+	const snapshot = payload.snapshot === undefined ? payload : payload.snapshot
+	if (!isRecord(snapshot)) throw new Error("herdr respondió un snapshot inválido: no es un objeto")
+	const agentsRaw = snapshot.agents
+	const panesRaw = snapshot.panes
+	if (agentsRaw !== undefined && !Array.isArray(agentsRaw)) {
+		throw new Error("herdr respondió un snapshot inválido: agents no es un arreglo")
+	}
+	if (panesRaw !== undefined && !Array.isArray(panesRaw)) {
+		throw new Error("herdr respondió un snapshot inválido: panes no es un arreglo")
+	}
+	if (!Array.isArray(agentsRaw) && !Array.isArray(panesRaw)) {
+		throw new Error("herdr respondió un snapshot inválido: faltan los arreglos agents o panes")
+	}
+	return mergePanes(arrayOf(panesRaw), arrayOf(agentsRaw))
 }
 
-/** `herdr pane list`: the panes array directly under `result`. */
+/** `herdr pane list`: the panes array directly under `result` (or `result.snapshot`). */
 export function parseHerdrPaneList(stdout: string): HerdrPaneSession[] {
 	const payload = parseEnvelope(stdout)
-	const panes = arrayOf(payload.panes ?? recordOf(payload.snapshot).panes)
-	return mergePanes(panes, [])
+	let panesRaw: unknown
+	if (payload.panes !== undefined) {
+		panesRaw = payload.panes
+	} else if (payload.snapshot !== undefined) {
+		if (!isRecord(payload.snapshot)) {
+			throw new Error("herdr respondió una lista de paneles inválida: snapshot no es un objeto")
+		}
+		panesRaw = payload.snapshot.panes
+	}
+	if (!Array.isArray(panesRaw)) {
+		throw new Error("herdr respondió una lista de paneles inválida: falta el arreglo panes")
+	}
+	return mergePanes(arrayOf(panesRaw), [])
 }
 
 /**
@@ -173,14 +194,20 @@ export function createHerdrActivityTracker(): HerdrActivityTracker {
 
 function parseEnvelope(stdout: string): Record<string, unknown> {
 	const parsed = JSON.parse(stdout) as unknown
-	const record = recordOf(parsed)
-	const error = record.error as Record<string, unknown> | undefined
-	if (error !== undefined && error !== null && typeof error === "object") {
-		const message = typeof error.message === "string" ? error.message : "error sin mensaje"
-		throw new Error(`herdr respondió error: ${message}`)
+	if (!isRecord(parsed)) throw new Error("herdr respondió un sobre inválido: no es un objeto JSON")
+	const record = parsed
+	const error = record.error
+	if (error !== undefined && error !== null) {
+		if (!isRecord(error)) {
+			const detail = typeof error === "string" ? error : JSON.stringify(error)
+			throw new Error(`herdr respondió error: ${detail ?? String(error)}`)
+		}
+		if (typeof error.message !== "string") throw new Error("herdr respondió error: error sin mensaje")
+		throw new Error(`herdr respondió error: ${error.message}`)
 	}
-	if (record.result !== undefined && record.result !== null && typeof record.result === "object") {
-		return record.result as Record<string, unknown>
+	if (record.result !== undefined) {
+		if (!isRecord(record.result)) throw new Error("herdr respondió un sobre inválido: result no es un objeto")
+		return record.result
 	}
 	return record
 }
@@ -218,8 +245,8 @@ function mergePanes(
 	return sessions
 }
 
-function recordOf(value: unknown): Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
 function arrayOf(value: unknown): Record<string, unknown>[] {

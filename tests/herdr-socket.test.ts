@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import sessionState from "../extensions/session-state.ts"
@@ -180,6 +180,24 @@ function makeStore(): Store {
 	}
 }
 
+function makeExecutable(dir: string, name = "herdr"): string {
+	const file = join(dir, name)
+	writeFileSync(file, "#!/bin/sh\nexit 0\n")
+	chmodSync(file, 0o755)
+	return file
+}
+
+function registerWorkspace(storeRoot: string, workspace: string, sessionId: string, cwd: string): void {
+	const directory = join(storeRoot, ".gs-monitor", "workspaces", workspace, "sessions")
+	mkdirSync(directory, { recursive: true })
+	writeFileSync(join(directory, `${sessionId}.json`), `${JSON.stringify({ sessionId, cwd, workspace })}\n`)
+}
+
+function latestJsonLine(file: string): Record<string, unknown> {
+	const lines = readFileSync(file, "utf8").trim().split("\n")
+	return (JSON.parse(lines.at(-1) ?? "{}") as Record<string, unknown>)
+}
+
 function makeContext(ui: FakeUI, sessionId: string, cwd: string) {
 	return {
 		cwd,
@@ -340,6 +358,7 @@ test("session-state lists live sessions from the herdr socket and keeps the stor
 			entries: [pendingChoice("call-1")],
 		})
 		store.write({ slug: BETA, sessionId: "01a27171-0000-7000-8000-0000000000cc", cwd: "/home/dona/Proyectos/beta", persona: "polar" })
+		registerWorkspace(store.root, "w3", CHILD_ID, "/home/dona/Proyectos/alfa")
 		const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-state-"))
 		try {
 			const socket = join(dir, "herdr.sock")
@@ -389,7 +408,15 @@ test("session-state degrades to a no disponible line with the cause when the her
 		})
 		await pi.run("session-state", "on", makeContext(ui, CHILD_ID, "/home/dona/Proyectos/alfa"))
 		const sent = String(pi.sent.at(-1)?.message.content ?? "")
-		assert.match(sent, /session-state · no disponible: socket de herdr: .*no such file or directory|ENOENT/)
+		const escapedMissingPath = missingPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+		assert.match(
+			sent,
+			new RegExp(
+				`^session-state · no disponible: socket de herdr: ${escapedMissingPath}: ENOENT: no such file or directory, stat '${escapedMissingPath}'$`,
+				"m",
+			),
+			"the degraded line names the socket path and its whole cause on its own line",
+		)
 		assert.match(sent, /persona ada/, "the store scan keeps reporting while the socket degrades")
 		await pi.emit("session_shutdown", makeContext(ui, CHILD_ID, "/home/dona/Proyectos/alfa"))
 	} finally {
@@ -412,6 +439,7 @@ test("session-monitor reads the herdr socket and still uses the store for the la
 				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: assistantText }] } },
 			],
 		})
+		registerWorkspace(store.root, "w3", CHILD_ID, "/home/dona/Proyectos/alfa")
 		const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-mon-"))
 		try {
 			const socket = join(dir, "herdr.sock")
@@ -448,6 +476,183 @@ test("session-monitor reads the herdr socket and still uses the store for the la
 			await pi.emit("session_shutdown", ctx)
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
+		}
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
+})
+
+test("socket ok keeps the workspace store filter so a pane never joins a store session of another workspace", async () => {
+	const store = makeStore()
+	const outside = "01a27171-0000-7000-8000-0000000000dd"
+	const insideOther = "01a27171-0000-7000-8000-0000000000ee"
+	try {
+		const assistantText = "texto del workspace ajeno"
+		store.write({
+			slug: ALFA,
+			sessionId: outside,
+			cwd: "/home/dona/Proyectos/alfa",
+			persona: "dona",
+			ageMs: 10 * MIN,
+			entries: [
+				pendingChoice("call-ajeno"),
+				{ type: "message", message: { role: "user", content: "trabajo ajeno" } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: assistantText }] } },
+			],
+		})
+		store.write({ slug: BETA, sessionId: insideOther, cwd: "/home/dona/Proyectos/beta", persona: "polar" })
+		registerWorkspace(store.root, "w9", outside, "/home/dona/Proyectos/alfa")
+		registerWorkspace(store.root, "w3", insideOther, "/home/dona/Proyectos/beta")
+		const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-scope-"))
+		try {
+			const socket = join(dir, "herdr.sock")
+			writeFileSync(socket, "")
+			const binary = makeExecutable(dir)
+			const calls: ExecCall[] = []
+			const payload = snapshotOf([
+				pane({ pane_id: "w3:p1", workspace_id: "w3", agent_status: "working", cwd: "/home/dona/Proyectos/alfa", foreground_cwd: "/home/dona/Proyectos/alfa", terminal_title: "π - Orquestador - alfa" }),
+				pane({ pane_id: "w3:p2", tab_id: "w3:t2", workspace_id: "w3", agent_status: "idle", cwd: "/home/dona/Proyectos/alfa", foreground_cwd: "/home/dona/Proyectos/alfa", terminal_title: "π - Dona - alfa" }),
+			])
+			const ui = makeUI()
+			const timers = makeTimers()
+			const pi = makePi()
+			sessionMonitor(pi.api as never, {
+				env: {
+					GS_MONITOR_SESSIONS_DIR: store.root,
+					HERDR_SOCKET_PATH: socket,
+					HERDR_WORKSPACE_ID: "w3",
+					HERDR_BIN_PATH: binary,
+				},
+				exec: execOf(calls, payload),
+				timers: timers.timers,
+				now: () => NOW,
+				sleep: async () => {},
+			})
+			const ctx = makeContext(ui, "01a27171-0000-7000-8000-0000000000aa", "/home/dona/Proyectos/alfa")
+			await pi.run("session-monitor", "on", ctx)
+			const noticesDir = join(store.root, ".gs-monitor", "workspaces", "w3", "notices")
+			assert.equal(existsSync(join(noticesDir, `${outside}.jsonl`)), false, "the out-of-workspace store session is not joined or noticed")
+			const paneNotice = join(noticesDir, "herdr_w3_p2.jsonl")
+			assert.equal(existsSync(paneNotice), true, "the pane is reported under its own herdr:<pane_id> session id")
+			const recordText = readFileSync(paneNotice, "utf8")
+			const record = latestJsonLine(paneNotice)
+			assert.equal(record.sessionId, "herdr:w3:p2")
+			assert.equal(record.persona, "dona")
+			assert.equal(record.question, undefined, "no pending question is borrowed from another workspace")
+			assert.equal(record.replyText, undefined, "no last assistant text is borrowed from another workspace")
+			assert.equal(recordText.includes(assistantText), false)
+			assert.equal(recordText.includes("¿Aplico el cambio?"), false)
+			await pi.emit("session_shutdown", ctx)
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
+})
+
+test("herdr socket parsers reject malformed envelopes and the reader degrades to unavailable with its cause", async () => {
+	const { parseHerdrPaneList, parseHerdrSnapshot, readHerdrSessions } = await import("../extensions/lib/herdr-socket.ts")
+	assert.throws(() => parseHerdrSnapshot('{"result":{}}'), Error)
+	assert.throws(() => parseHerdrSnapshot('{"error":"boom"}'), Error)
+	assert.throws(() => parseHerdrSnapshot("[]"), Error)
+	assert.throws(() => parseHerdrSnapshot('{"result":42}'), Error)
+	assert.throws(() => parseHerdrSnapshot('{"result":{"snapshot":{}}}'), Error)
+	assert.throws(() => parseHerdrPaneList('{"result":{}}'), Error)
+	assert.throws(() => parseHerdrPaneList('{"result":{"panes":"no"}}'), Error)
+	assert.throws(() => parseHerdrPaneList('{"error":"boom"}'), Error)
+	assert.equal(parseHerdrSnapshot(snapshotOf([])).length, 0, "an empty panes array stays valid")
+	assert.equal(parseHerdrPaneList('{"id":"cli:pane:list","result":{"panes":[]}}').length, 0)
+
+	const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-bad-"))
+	try {
+		const socket = join(dir, "herdr.sock")
+		writeFileSync(socket, "")
+		const binary = makeExecutable(dir)
+		for (const stdout of ['{"result":{}}', '{"error":"boom"}']) {
+			const calls: ExecCall[] = []
+			const malformed = await readHerdrSessions({
+				env: { HERDR_SOCKET_PATH: socket, HERDR_BIN_PATH: binary },
+				exec: execOf(calls, stdout),
+				cwd: "/tmp",
+			})
+			assert.equal(malformed.status, "unavailable", `malformed snapshot ${stdout} must not report ok`)
+			assert.equal(malformed.status === "unavailable" ? malformed.socketPath : "", socket)
+			const cause = malformed.status === "unavailable" ? malformed.cause : ""
+			assert.match(cause, new RegExp(socket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+			assert.equal(calls.length, 1)
+		}
+		const okCalls: ExecCall[] = []
+		const empty = await readHerdrSessions({
+			env: { HERDR_SOCKET_PATH: socket, HERDR_BIN_PATH: binary },
+			exec: execOf(okCalls, snapshotOf([])),
+			cwd: "/tmp",
+		})
+		assert.equal(empty.status, "ok")
+		assert.equal(empty.status === "ok" ? empty.panes.length : -1, 0)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test("herdr activity tracker holds the store fallback and jumps to refresh time only when revision or state_change_seq changes", async () => {
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const tracker = createHerdrActivityTracker()
+	const base = { pane_id: "w3:p1", revision: 2, state_change_seq: 10 }
+	assert.equal(tracker.observe(base as never, 1_000, 5_000), 1_000, "the first observe takes the store fallback")
+	assert.equal(tracker.observe({ ...base } as never, 1_000, 6_000), 1_000, "an unchanged signature holds the activity")
+	assert.equal(tracker.observe({ ...base, revision: 3 } as never, 1_000, 7_000), 7_000, "a changed revision jumps to nowMs")
+	assert.equal(tracker.observe({ ...base, revision: 3 } as never, 1_000, 8_000), 7_000, "the new activity is held afterwards")
+	assert.equal(
+		tracker.observe({ ...base, revision: 3, state_change_seq: 11 } as never, 1_000, 9_000),
+		9_000,
+		"a changed state_change_seq jumps to nowMs",
+	)
+})
+
+test("a matched store open tool with an unknown or absent socket status stalls past the threshold", async () => {
+	const { scanSessionStates, sessionStatesFromHerdr } = await import("../extensions/lib/session-state.ts")
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const store = makeStore()
+	const sessionId = "01a27171-0000-7000-8000-000000000041"
+	try {
+		store.write({
+			slug: ALFA,
+			sessionId,
+			cwd: "/home/dona/Proyectos/alfa",
+			persona: "dona",
+			ageMs: 10 * MIN,
+			entries: [
+				{
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "call-open", name: "bash", arguments: { command: "sleep 1" } }],
+					},
+				},
+			],
+		})
+		const storeSessions = scanSessionStates(store.root, { nowMs: NOW, thresholdMs: 5 * MIN }).sessions
+		for (const status of ["unknown", undefined]) {
+			const state = sessionStatesFromHerdr({
+				panes: [
+					pane({
+						pane_id: "w3:p1",
+						workspace_id: "w3",
+						agent_status: status,
+						cwd: "/home/dona/Proyectos/alfa",
+						foreground_cwd: "/home/dona/Proyectos/alfa",
+						terminal_title: "π - Dona - alfa",
+					}),
+				],
+				storeSessions,
+				activity: createHerdrActivityTracker(),
+				nowMs: NOW,
+				thresholdMs: 5 * MIN,
+			})[0]
+			assert.equal(state?.sessionId, sessionId)
+			assert.equal(state?.openTool, "bash")
+			assert.equal(state?.phase, "stalled", `status ${String(status)} with open tool past threshold stalls`)
 		}
 	} finally {
 		rmSync(store.root, { recursive: true, force: true })
