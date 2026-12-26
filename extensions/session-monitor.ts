@@ -98,6 +98,7 @@ import {
 } from "./lib/delegation-guard.ts"
 import { readIntervalMs, type MonitorEnv } from "./lib/env.ts"
 import { defaultExec, type Exec } from "./lib/exec.ts"
+import { createHerdrActivityTracker, readHerdrSessions } from "./lib/herdr-socket.ts"
 import {
 	createMonitor,
 	degradedLine,
@@ -170,6 +171,7 @@ import {
 	type Delegation,
 } from "./lib/session-progress.ts"
 import {
+	applyHerdrSessions,
 	createSessionStateReader,
 	liveSessionIds,
 	readOpenSessionPrompt,
@@ -332,6 +334,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	// One reader per activation: a session file is parsed again only when it changed, and the whole scan is reused
 	// inside the short scan-cache TTL (GS_MONITOR_SESSION_SCAN_TTL_MS) unless the store directory mtime changes.
 	const reader = createSessionStateReader({ scanCacheTtlMs: readSessionScanCacheTtlMs(env), now })
+	const herdrActivity = createHerdrActivityTracker()
 	/** The prompt of this session that is open right now, announced once (S15). */
 	let pending: PromptAnnouncement | undefined
 	/** One-shot deliveries of this activation: each state change and prompt announcement travels exactly once (S15/S22). */
@@ -354,16 +357,20 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			const own = ownSessionId(ctx as SessionContext)
 			const scope = workspaceSessionScope({ env, sessionsRoot })
 			for (const failure of scope.failures) lines.push(degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
+			const herdr = await readHerdrSessions({ env, exec, cwd: ctx.cwd })
 			let scan
 			try {
 				scan = reader.scan(sessionsRoot, {
 					nowMs,
 					thresholdMs,
-					sessionIds: workspaceSessionFilterIds(scope, own),
+					sessionIds: herdr.status === "ok" ? undefined : workspaceSessionFilterIds(scope, own),
 				})
 			} catch (error) {
 				return [degradedLine(COMMAND, errorCause(error))]
 			}
+			const applied = applyHerdrSessions({ herdr, storeScan: scan, nowMs, thresholdMs, activity: herdrActivity })
+			scan = applied.scan
+			if (applied.failure !== undefined) lines.push(degradedLine(COMMAND, `${applied.failure.scope}: ${applied.failure.cause}`))
 
 			// The orchestrator of each delegated session, so the report can be addressed (S22).
 			let tasks: SubagentTask[] = []
@@ -639,16 +646,20 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	 * the session side is not repeated one extra turn. A scan failure is thrown so the caller reports the single
 	 * "no disponible" line and lets the turn close (S3); a sync failure is returned as a degradation line.
 	 */
-	async function refreshNoticesForTurn(own: string | undefined): Promise<string[]> {
+	async function refreshNoticesForTurn(own: string | undefined, cwd?: string): Promise<string[]> {
 		const lines: string[] = []
 		const nowMs = now()
 		const scope = workspaceSessionScope({ env, sessionsRoot })
 		for (const failure of scope.failures) lines.push(degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
-		const scan = reader.scan(sessionsRoot, {
+		const herdr = await readHerdrSessions({ env, exec, cwd })
+		const storeScan = reader.scan(sessionsRoot, {
 			nowMs,
 			thresholdMs,
-			sessionIds: workspaceSessionFilterIds(scope, own),
+			sessionIds: herdr.status === "ok" ? undefined : workspaceSessionFilterIds(scope, own),
 		})
+		const applied = applyHerdrSessions({ herdr, storeScan, nowMs, thresholdMs, activity: herdrActivity })
+		if (applied.failure !== undefined) lines.push(degradedLine(COMMAND, `${applied.failure.scope}: ${applied.failure.cause}`))
+		const scan = applied.scan
 		let tasks: SubagentTask[] = []
 		let delegations: Map<string, Delegation>
 		try {
@@ -959,7 +970,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			if (!monitor.isActive()) return undefined
 			const own = ownSessionId(ctx)
 			if (own === undefined) return undefined
-			for (const line of await refreshNoticesForTurn(own)) notify(ctx, line, "warning")
+			for (const line of await refreshNoticesForTurn(own, ctx.cwd)) notify(ctx, line, "warning")
 			const pendingRead = pendingNoticesFor(own)
 			for (const line of pendingRead.failures) notify(ctx, line, "warning")
 			const notices = deliverPendingNotices(pendingRead.notices, ctx)
@@ -995,7 +1006,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				if (!monitor.isActive()) return undefined
 				const own = ownSessionId(ctx)
 				if (own === undefined) return undefined
-				for (const line of await refreshNoticesForTurn(own)) notify(ctx, line, "warning")
+				for (const line of await refreshNoticesForTurn(own, ctx.cwd)) notify(ctx, line, "warning")
 				const pendingRead = pendingNoticesFor(own)
 				for (const line of pendingRead.failures) notify(ctx, line, "warning")
 				const notices = deliverPendingNotices(pendingRead.notices, ctx)
