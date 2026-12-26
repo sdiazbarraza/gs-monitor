@@ -267,14 +267,16 @@ test("the aggregator registers one command, keeps every alias, and registers the
 			["registerTool:resolveNotice", "registerTool:resolvePrDecision"],
 			"session-monitor registers resolveNotice (S5) and pr-monitor registers resolvePrDecision (S22)",
 		)
-		// The only events are the session teardown plus the blocking-prompt lifecycle `session-monitor` announces and
-		// answers (S15-S20); the decision tool is the only tool surface.
+		// The events are the session teardown, the blocking-prompt lifecycle `session-monitor` announces and answers
+		// (S15-S20), and the real tool/turn events of the full-delegation guard; the decision tool is the only tool surface.
 		assert.deepEqual([...new Set(harness.pi.used.filter((entry) => entry.startsWith("on:")))].sort(), [
 			"on:before_agent_start",
 			"on:message_start",
 			"on:session_shutdown",
 			"on:session_start",
+			"on:tool_execution_start",
 			"on:turn_end",
+			"on:turn_start",
 			"on:ui_prompt_end",
 			"on:ui_prompt_start",
 		])
