@@ -315,41 +315,75 @@ export async function syncNoticeRecords(
 	const failures = [...store.failures]
 	const pending = store.all.filter((record): record is IdleNoticeRecord => record.status === "pending")
 	// S8/S19: once a valid decision closed a notice as `resolved`, or the retry cap dead-lettered it, the same
-	// session does not get a new pending notice on the next tick; the recorded closure is the end of that obligation.
-	const closedSessions = new Set(
-		store.all
-			.filter((record) => record.status === "resolved" || record.status === "dead-letter")
-			.map((record) => record.sessionId),
+	// obligation does not get a new pending notice on the next tick; a reply notice is scoped to its own reply, so a
+	// later turn of the same session is a new obligation.
+	const closedRecords = store.all.filter(
+		(record): record is ResolvedNoticeRecord | DeadLetteredNoticeRecord =>
+			record.status === "resolved" || record.status === "dead-letter",
 	)
+	const closedByDecision = (sessionId: string, candidate: NoticeCandidate): boolean =>
+		closedRecords.some(
+			(record) =>
+				record.sessionId === sessionId &&
+				(record.kind ?? undefined) === (candidate.kind ?? undefined) &&
+				(candidate.kind !== "reply" || record.replyKey === candidate.replyKey) &&
+				// S8: a working heartbeat is a new continuity report, never suppressed by an older closure; only the
+				// very same final heartbeat stays closed once a decision resolved it.
+				(candidate.kind !== "heartbeat" ||
+					(candidate.finished === true && record.finished === true && record.heartbeatAtMs === candidate.heartbeatAtMs)),
+		)
 	const leases = readSessionLeases(root)
 	const live = liveSessionIdsWithLeases(sessions, leases, nowMs)
 	const sessionById = new Map(sessions.map((session) => [session.sessionId, session]))
 	const desired = new Map<string, NoticeCandidate>()
 	for (const candidate of candidates) {
 		const session = candidate.session
-		if (session.phase !== "idle" && session.phase !== "stalled") continue
+		if (candidate.kind === undefined && session.phase !== "idle" && session.phase !== "stalled") continue
 		if (!live.has(session.sessionId)) continue
-		if (closedSessions.has(session.sessionId)) continue
+		if (closedByDecision(session.sessionId, candidate)) continue
 		desired.set(session.sessionId, candidate)
 	}
-	// A still-stuck live session whose delegation read failed keeps its existing notice instead of losing its
-	// orchestrator; an expired lease never phantom-closes a notice nor revives a ghost.
+	// A still-stuck or still-blocked live session whose delegation read failed keeps its existing notice instead of
+	// losing its orchestrator; an expired lease never phantom-closes a notice nor revives a ghost. A notice whose
+	// session is no longer the live session of its worktree is pruned even when its session/progress file still exists
+	// or its old lease is still unexpired: the live session (newest for that worktree) supersedes it.
 	const keepPending = new Set<string>()
 	for (const record of pending) {
 		if (desired.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
 		const stuck = session !== undefined && (session.phase === "idle" || session.phase === "stalled")
-		if (session !== undefined && stuck && live.has(session.sessionId)) {
-			desired.set(record.sessionId, { session, orchestratorSessionId: record.orchestratorSessionId })
+		const blocked = session !== undefined && (session.phase === "pending" || session.phase === "defect")
+		// A final heartbeat (S8) stays pending until the orchestrator records a decision or the retry cap dead-letters it.
+		if (record.kind === "heartbeat" && record.finished === true) {
+			keepPending.add(record.sessionId)
 			continue
 		}
-		if (session !== undefined && stuck && !hasLiveSuccessor(session, sessions, live)) {
+		// A question notice only survives while the question is still open; a stuck/reply notice while the session is stuck.
+		const needsNotice = record.kind === "question" ? blocked : stuck
+		// A notice whose session is no longer the live session of its worktree is pruned even when its session/progress
+		// file still exists or its old lease is still unexpired: the live session (newest for that worktree) supersedes it.
+		const successor = liveSuccessorInWorktree(record, session, sessions, live)
+		if (successor !== undefined) continue
+		if (session !== undefined && needsNotice && live.has(session.sessionId)) {
+			const restored: NoticeCandidate = { session, orchestratorSessionId: record.orchestratorSessionId }
+			if (record.kind !== undefined) restored.kind = record.kind
+			if (record.question !== undefined) restored.question = record.question
+			if (record.alternatives !== undefined) restored.alternatives = record.alternatives
+			if (record.replyText !== undefined) restored.replyText = record.replyText
+			if (record.replyKey !== undefined) restored.replyKey = record.replyKey
+			if (record.heartbeatAtMs !== undefined) restored.heartbeatAtMs = record.heartbeatAtMs
+			if (record.finished === true) restored.finished = true
+			if (record.subdivide === true) restored.subdivide = true
+			desired.set(record.sessionId, restored)
+			continue
+		}
+		if (session !== undefined && needsNotice) {
 			keepPending.add(record.sessionId)
 			continue
 		}
 		if (session === undefined) {
 			// A failed scan read is not a disappearance (R4-ghostclose): the session file still being there, or its
-			// lease still being live, keeps the notice pending until the session really goes away.
+			// lease still being live, keeps the notice pending until the session really goes away or is superseded.
 			const filePresent = record.sessionFile !== undefined && existsSync(record.sessionFile)
 			const leaseLive = isLeaseLive(leases.get(record.sessionId), nowMs)
 			if (filePresent || leaseLive) {
@@ -360,11 +394,35 @@ export async function syncNoticeRecords(
 	}
 	const existingById = new Map(pending.map((record) => [record.sessionId, record]))
 	const latestById = new Map(store.all.map((record) => [record.sessionId, record]))
+	const kindKey = (record: { kind?: NoticeKind }): string => record.kind ?? "stuck"
 	let cleared = 0
+	// Sessions whose previous pending obligation was closed because a different kind of notice superseded it (S8):
+	// the new notice starts a fresh obligation (own clocks and counters) right after the recorded closure.
+	const superseded = new Set<string>()
 	for (const record of pending) {
-		if (desired.has(record.sessionId) || keepPending.has(record.sessionId)) continue
+		const candidate = desired.get(record.sessionId)
+		if (candidate !== undefined) {
+			if (kindKey(record) === kindKey(candidate)) continue
+			const session = sessionById.get(record.sessionId)
+			try {
+				const closed = closeNoticeRecord(
+					root,
+					record,
+					autoResolvedClosure(record, session, session !== undefined && live.has(session.sessionId), false, nowMs),
+					{ expectedRevision: record.revision, writer, nowMs },
+				)
+				if (closed) {
+					cleared += 1
+					superseded.add(record.sessionId)
+				}
+			} catch (error) {
+				failures.push({ scope: `${record.sessionId}${LOG_SUFFIX}`, cause: causeOf(error) })
+			}
+			continue
+		}
+		if (keepPending.has(record.sessionId)) continue
 		const session = sessionById.get(record.sessionId)
-		const successorLive = session !== undefined && hasLiveSuccessor(session, sessions, live)
+		const successorLive = liveSuccessorInWorktree(record, session, sessions, live) !== undefined
 		try {
 			const closed = closeNoticeRecord(
 				root,
@@ -386,7 +444,15 @@ export async function syncNoticeRecords(
 	const ordered = [...desired.entries()].sort(([left], [right]) => left.localeCompare(right))
 	const evidences = await Promise.all(
 		ordered.map(async ([, candidate]): Promise<NoticeEvidence> => {
-			const base: NoticeEvidence = candidate.subdivide === true ? { subdivide: true } : {}
+			const base: NoticeEvidence = {}
+			if (candidate.kind !== undefined) base.kind = candidate.kind
+			if (candidate.question !== undefined) base.question = candidate.question
+			if (candidate.alternatives !== undefined) base.alternatives = candidate.alternatives
+			if (candidate.replyText !== undefined) base.replyText = candidate.replyText
+			if (candidate.replyKey !== undefined) base.replyKey = candidate.replyKey
+			if (candidate.heartbeatAtMs !== undefined) base.heartbeatAtMs = candidate.heartbeatAtMs
+			if (candidate.finished === true) base.finished = true
+			if (candidate.subdivide === true) base.subdivide = true
 			if (evidenceFor === undefined) return base
 			try {
 				return { ...base, ...(await evidenceFor(candidate.session)) }
@@ -399,7 +465,8 @@ export async function syncNoticeRecords(
 	const records: IdleNoticeRecord[] = []
 	for (let index = 0; index < ordered.length; index += 1) {
 		const [sessionId, candidate] = ordered[index]
-		const previous = existingById.get(sessionId)
+		const wasSuperseded = superseded.has(sessionId)
+		const previous = wasSuperseded ? undefined : existingById.get(sessionId)
 		const record = noticeRecordOf(
 			candidate.session,
 			candidate.orchestratorSessionId,
@@ -410,12 +477,11 @@ export async function syncNoticeRecords(
 		// S19: the delivery clock and attempt count survive reconciliation; they only reset when a new notice is born.
 		if (previous?.deliveryAttempts !== undefined) record.deliveryAttempts = previous.deliveryAttempts
 		if (previous?.lastDeliveredAtMs !== undefined) record.lastDeliveredAtMs = previous.lastDeliveredAtMs
+		const baseRevision = wasSuperseded
+			? (existingById.get(sessionId)?.revision ?? 0) + 1
+			: previous?.revision ?? latestById.get(sessionId)?.revision ?? 0
 		try {
-			const written = publishNoticeRecord(root, record, {
-				expectedRevision: previous?.revision ?? latestById.get(sessionId)?.revision ?? 0,
-				writer,
-				nowMs,
-			})
+			const written = publishNoticeRecord(root, record, { expectedRevision: baseRevision, writer, nowMs })
 			if (written || previous !== undefined) records.push(record)
 		} catch (error) {
 			failures.push({ scope: `${sessionId}${LOG_SUFFIX}`, cause: causeOf(error) })
@@ -424,15 +490,37 @@ export async function syncNoticeRecords(
 	return { records, failures, cleared }
 }
 
-/** Whether a newer live session exists in the same worktree/cwd, so a ghost may really be relaunched (S15). */
-function hasLiveSuccessor(session: SessionState, sessions: readonly SessionState[], live: ReadonlySet<string>): boolean {
-	const tab = tabWorktreeOf(session)
+/**
+ * The live session of the same worktree that supersedes a pending notice (the newest live session there when the
+ * notice's own session is not it), so a ghost is pruned even if its record/session file still exists or its old
+ * lease is unexpired (S15). When the session is missing from the scan, the notice's recorded worktree identity
+ * (cwd, else worktree, else tab) is compared against every live session.
+ */
+function liveSuccessorInWorktree(
+	record: IdleNoticeRecord,
+	session: SessionState | undefined,
+	sessions: readonly SessionState[],
+	live: ReadonlySet<string>,
+): SessionState | undefined {
+	const key = session !== undefined ? worktreeKeyOf(session) : noticeWorktreeKeyOf(record)
+	let chosen: SessionState | undefined
 	for (const other of sessions) {
-		if (other.sessionId === session.sessionId) continue
-		if (tabWorktreeOf(other) !== tab) continue
-		if (other.sessionId > session.sessionId && live.has(other.sessionId)) return true
+		if (other.sessionId === record.sessionId) continue
+		if (!live.has(other.sessionId)) continue
+		if (worktreeKeyOf(other) !== key) continue
+		if (chosen === undefined || other.sessionId > chosen.sessionId) chosen = other
 	}
-	return false
+	return chosen
+}
+
+/** The worktree identity recorded on a notice: cwd when known, else the recorded worktree root, else its tab. */
+function noticeWorktreeKeyOf(record: Pick<IdleNoticeRecord, "cwd" | "worktree" | "tab">): string {
+	const cwd = record.cwd?.trim()
+	if (cwd !== undefined && cwd.length > 0 && cwd !== "desconocido") return cwd
+	const worktree = record.worktree?.trim()
+	if (worktree !== undefined && worktree.length > 0) return worktree
+	const tab = record.tab?.trim()
+	return tab !== undefined && tab.length > 0 ? tab : "desconocido"
 }
 
 /** Options shared by notice writes: compare-and-swap on the revision and the single-writer fencing lease (S16). */
@@ -465,6 +553,13 @@ export function publishNoticeRecord(root: string, record: IdleNoticeRecord, opti
 		current.lastAssistant === record.lastAssistant &&
 		current.orchestratorSessionId === record.orchestratorSessionId &&
 		current.firstSeenAtMs === record.firstSeenAtMs &&
+		current.kind === record.kind &&
+		current.question === record.question &&
+		JSON.stringify(current.alternatives ?? null) === JSON.stringify(record.alternatives ?? null) &&
+		current.replyText === record.replyText &&
+		current.replyKey === record.replyKey &&
+		current.heartbeatAtMs === record.heartbeatAtMs &&
+		current.finished === record.finished &&
 		current.subdivide === record.subdivide &&
 		current.deliveryAttempts === record.deliveryAttempts &&
 		current.lastDeliveredAtMs === record.lastDeliveredAtMs &&
@@ -1305,6 +1400,14 @@ function autoResolvedClosure(
 	nowMs: number,
 ): NoticeClosureInput {
 	if (session === undefined) {
+		if (hasLiveSuccessorInWorktree) {
+			return {
+				status: "auto-resolved",
+				closedAtMs: nowMs,
+				reason: "relaunched",
+				evidence: { state: "relaunched", minutes: record.minutes, lastStep: record.lastStep ?? "no disponible" },
+			}
+		}
 		return {
 			status: "auto-resolved",
 			closedAtMs: nowMs,

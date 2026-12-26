@@ -1128,6 +1128,96 @@ test("a pending notice and progress record for a closed session are pruned when 
 	}
 })
 
+test("a pending notice for a superseded session is pruned when a newer live session shares its worktree cwd without the same worktree entry", async () => {
+	const store = makeStore()
+	try {
+		const oldFile = store.writeSession({
+			sessionId: CHILD,
+			persona: "yoly",
+			name: "sesión vieja",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: oldFile })
+		const harness = await activate(store)
+		const oldNotice = noticeLogPath(store, CHILD)
+		const oldProgress = join(store.progress, `${CHILD}.json`)
+		assert.equal(readNoticeLatest(oldNotice).status, "pending")
+		assert.equal(existsSync(oldProgress), true)
+
+		// The live Yoly session is newer and runs in the same worktree/cwd, without the worktree custom entry.
+		store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "yoly",
+			name: "sesión viva",
+			cwd: WORKTREE_CWD,
+			mtimeMs: NOW - 60_000,
+		})
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
+		await harness.timers.tick()
+
+		const closed = readNoticeLatest(oldNotice) as { status?: string; reason?: string; sessionId?: string }
+		assert.equal(closed.status, "auto-resolved")
+		assert.equal(closed.reason, "relaunched")
+		assert.equal(closed.sessionId, CHILD)
+		assert.equal(existsSync(oldProgress), false, "ghost progress record must be pruned")
+		assert.equal(existsSync(noticeLogPath(store, NEW_CHILD)), false)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const result = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0]
+		assert.equal(result, undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a pending notice for a closed session is pruned even when its progress record and live lease remain and its worktree has a newer live session", async () => {
+	const store = makeStore()
+	try {
+		const oldFile = store.writeSession({
+			sessionId: CHILD,
+			persona: "yoly",
+			name: "sesión cerrada",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: oldFile })
+		const harness = await activate(store)
+		const oldNotice = noticeLogPath(store, CHILD)
+		const oldProgress = join(store.progress, `${CHILD}.json`)
+		assert.equal(readNoticeLatest(oldNotice).status, "pending")
+		assert.equal(existsSync(oldProgress), true)
+
+		// The old session file is gone (touchObservedLeases no longer sees it), while its notice, progress record
+		// and still-unexpired lease remain. A newer live session in the same worktree supersedes it.
+		rmSync(oldFile)
+		store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "yoly",
+			name: "sesión viva",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			mtimeMs: NOW - 60_000,
+		})
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
+		await harness.timers.tick()
+
+		const closed = readNoticeLatest(oldNotice) as { status?: string; reason?: string }
+		assert.equal(closed.status, "auto-resolved")
+		assert.equal(closed.reason, "relaunched")
+		assert.equal(existsSync(oldProgress), false, "ghost progress record must be pruned")
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 test("a pending notice carries issue number, branch, last commit, dirty count, last step and last assistant line", async () => {
 	const store = makeStore()
 	try {
