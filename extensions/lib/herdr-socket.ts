@@ -131,6 +131,46 @@ export async function readHerdrSessions(options: {
 	return { status: "ok", panes: scoped, socketPath, workspace }
 }
 
+/** Persona and topic from a `terminal_title` such as `π - Dona - alfa` (S2). */
+export function parseHerdrTitle(title: string | undefined): { persona?: string; topic?: string } {
+	const raw = title?.trim()
+	if (raw === undefined || raw.length === 0) return {}
+	let rest = raw.startsWith("π") ? raw.slice(1).trim() : raw
+	rest = rest.replace(/^[-–—|:]\s*/, "").trim()
+	const parts = rest
+		.split(/\s+[-–—|]\s+/)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0)
+	if (parts.length === 0) return {}
+	if (parts.length === 1) return { topic: parts[0] }
+	return { persona: parts[0].toLowerCase(), topic: parts.slice(1).join(" - ") }
+}
+
+/** Tracks `revision`/`state_change_seq` per pane to derive the last activity moment across refreshes (S2). */
+export interface HerdrActivityTracker {
+	observe(pane: HerdrPaneSession, fallbackMs: number | undefined, nowMs: number): number
+}
+
+export function createHerdrActivityTracker(): HerdrActivityTracker {
+	const seen = new Map<string, { signature: string; lastActivityMs: number }>()
+	return {
+		observe(pane, fallbackMs, nowMs) {
+			const signature = `${pane.revision ?? ""}:${pane.state_change_seq ?? ""}`
+			const previous = seen.get(pane.pane_id)
+			if (previous === undefined) {
+				const lastActivityMs = fallbackMs ?? nowMs
+				seen.set(pane.pane_id, { signature, lastActivityMs })
+				return lastActivityMs
+			}
+			if (previous.signature !== signature) {
+				previous.signature = signature
+				previous.lastActivityMs = nowMs
+			}
+			return previous.lastActivityMs
+		},
+	}
+}
+
 function parseEnvelope(stdout: string): Record<string, unknown> {
 	const parsed = JSON.parse(stdout) as unknown
 	const record = recordOf(parsed)
