@@ -49,6 +49,15 @@ Every activation refreshes once immediately, so the first lines appear as soon a
 - **Isolated start-up** — a monitor that cannot start (an unreadable store, a timer that refuses) degrades to its own `no disponible` line carrying the cause, and the other three still start. The activation line says how many started: `gs-monitor activado: 3 de 4 monitores; no arrancó session-state (<causa>).`
 - **Nothing shared beyond the registry** — each monitor keeps its own timers and its own delivery: hidden context with `display: false` for `session-monitor`, `subagent-watch` and `session-state`, a headed session message for `pr-monitor`, and no report status line or widget painted anywhere; `off` clears all four.
 
+### Automatic herdr workspace scope
+
+Inside herdr, Gentle Shell exports `HERDR_WORKSPACE_ID` in every pane of a workspace. When it is present, gs-monitor isolates itself automatically — no per-workspace variable is configured:
+
+- **Own stores** — every `.gs-monitor` store becomes `<sessions root>/.gs-monitor/workspaces/<safe id>/<kind>/`: `progress`, `notices`, `prompts` and `prs`. The id is trimmed and sanitized to a single safe directory name: characters outside `[A-Za-z0-9._-]` become `_`, and `.`/`..`/empty become `sin-id`; an id that had to be changed (or fell back to `sin-id`) also carries a short stable hash suffix `-<hash>` of the original id, so two distinct workspace ids never share one directory even when their sanitized forms collide. Ids already valid keep their plain name. The explicit `GS_MONITOR_PROGRESS_DIR`, `GS_MONITOR_NOTICES_DIR`, `GS_MONITOR_PROMPTS_DIR` and `GS_MONITOR_PR_NOTICES_DIR` overrides still win when defined.
+- **Session registry** — when a Gentle Shell session starts, the extension writes `<sessions root>/.gs-monitor/workspaces/<safe id>/sessions/<session id>.json` with `{ sessionId, cwd, workspace }`, even while every monitor is off. The session file name follows the same collision-free rule (`<safe session id>-<hash>.json` when the id had to be sanitized), so two distinct session ids never overwrite each other's record. `session-monitor`, `session-state` and `subagent-watch` then list only the sessions (and tasks whose parent/child session or cwd belongs to them) of the current workspace. `session-state` and `session-monitor` scan the shared session store but filter it by that registry; `pr-monitor` uses the same scope when locating the orchestrator session. The current session's own id always counts as inside its workspace, so a missing or corrupt own record never drops its session from its own report.
+- **Read-only Gentle Shell stores** — the session store, `gentle-agents/tasks` and `gentle-agents/presence` are never written. A missing, corrupt or unreadable workspace registry degrades to a `no disponible` line with its cause (the readable records still count) and never breaks the session.
+- **Outside herdr** — when `HERDR_WORKSPACE_ID` is missing or empty, no registry file is written and every store stays at the legacy global `<sessions root>/.gs-monitor/<kind>` (and `<notices root>/prs` for PR notices), exactly as before.
+
 ## Launching a persona in a new kitty tab
 
 ```bash
@@ -494,6 +503,7 @@ Nothing here throws into the conversation. `subagent-watch` degrades the same wa
 | `GS_MONITOR_SESSIONS_INTERVAL_MS` | `30000` | Refresh interval of `session-monitor`, and its activity window |
 | `GS_MONITOR_PR_INTERVAL_MS` | `60000` | Refresh interval of `pr-monitor` |
 | `GS_MONITOR_SESSIONS_DIR` | the store of the current session | Sessions root to watch instead of `~/.gentle-shell/agent/sessions` |
+| `HERDR_WORKSPACE_ID` | exported by Gentle Shell in every herdr pane | Automatic workspace scope: derived stores under `<sessions root>/.gs-monitor/workspaces/<safe id>/<kind>/` and per-workspace session filtering (sanitized ids get a short stable `-<hash>` suffix so distinct ids never collide); missing or empty keeps the global behavior |
 | `GS_MONITOR_SUBAGENT_INTERVAL_MS` | `30000` | Refresh interval of `subagent-watch` |
 | `GS_MONITOR_SUBAGENT_STALL_MS` | `300000` (5 min) | How long a `running` task may stay unchanged before `subagent-watch` reports it as stopped, and the wait it names before `subagent_cancel` |
 | `GS_MONITOR_SUBAGENT_TASKS_DIR` | `~/.gentle-shell/agent/gentle-agents/tasks` | Task store to watch instead of the default one |
