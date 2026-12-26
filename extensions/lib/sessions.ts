@@ -7,13 +7,86 @@
  * touched file is read, and only to learn the `cwd` recorded by the session header.
  */
 
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { closeSync, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
-import type { MonitorEnv } from "./env.ts"
+import { readIntervalMs, type MonitorEnv } from "./env.ts"
 
 /** Default refresh interval, and therefore the default activity window, of the session monitor. */
 export const SESSIONS_INTERVAL_MS = 30_000
+
+/** Short default TTL of the in-memory session-store scan cache. */
+export const SESSION_SCAN_CACHE_TTL_MS = 5_000
+/** Environment override of the session-store scan cache TTL. */
+export const SESSION_SCAN_CACHE_TTL_ENV = "GS_MONITOR_SESSION_SCAN_TTL_MS"
+
+/** TTL of the session-store scan cache, from the environment when it is a positive number, else the short default. */
+export function readSessionScanCacheTtlMs(env?: MonitorEnv): number {
+	return readIntervalMs(env, SESSION_SCAN_CACHE_TTL_ENV, SESSION_SCAN_CACHE_TTL_MS)
+}
+
+export interface SessionScanCacheOptions {
+	ttlMs: number
+	/** Clock used when a caller does not supply `nowMs`; defaults to `Date.now`. */
+	now?: () => number
+}
+
+export interface SessionScanCache<T> {
+	/** The cached scan for `root` if it is within the TTL and the store directory mtime did not change. */
+	get(root: string, nowMs?: number): T | undefined
+	/** Store one scan result, stamped with the current time and the store directory mtime. */
+	set(root: string, value: T, nowMs?: number): void
+	clear(root?: string): void
+}
+
+interface CachedSessionScan<T> {
+	atMs: number
+	dirMtimeMs: number
+	value: T
+}
+
+/**
+ * In-memory TTL cache of a session-store scan, keyed by root. A hit is served only while the TTL has not elapsed
+ * and the store directory mtime is unchanged; a missing or unreadable root invalidates the entry so the caller's
+ * next scan reports the real failure instead of stale data.
+ */
+export function createSessionScanCache<T>(options: SessionScanCacheOptions): SessionScanCache<T> {
+	const entries = new Map<string, CachedSessionScan<T>>()
+	const clock = (nowMs?: number): number => nowMs ?? options.now?.() ?? Date.now()
+	const dirMtimeOf = (root: string): number | undefined => {
+		try {
+			return statSync(root).mtimeMs
+		} catch {
+			return undefined
+		}
+	}
+	return {
+		get(root, nowMs) {
+			const entry = entries.get(root)
+			if (entry === undefined) return undefined
+			if (options.ttlMs <= 0 || clock(nowMs) - entry.atMs >= options.ttlMs) {
+				entries.delete(root)
+				return undefined
+			}
+			if (dirMtimeOf(root) !== entry.dirMtimeMs) {
+				entries.delete(root)
+				return undefined
+			}
+			return entry.value
+		},
+		set(root, value, nowMs) {
+			if (options.ttlMs <= 0) return
+			const dirMtimeMs = dirMtimeOf(root)
+			if (dirMtimeMs === undefined) return
+			entries.set(root, { atMs: clock(nowMs), dirMtimeMs, value })
+		},
+		clear(root) {
+			if (root === undefined) entries.clear()
+			else entries.delete(root)
+		},
+	}
+}
 
 /** Enough to hold a session header; the rest of the file is never read. */
 const HEADER_BYTES = 8 * 1024
@@ -84,6 +157,11 @@ export function scanSessionActivity(root: string, options: ScanSessionOptions = 
 	}
 
 	return sessions.sort((left, right) => right.lastActivityMs - left.lastActivityMs)
+}
+
+/** `sha256(sessionId)`, the session hash Gentle Shell writes in its presence files. */
+export function presenceSessionHash(sessionId: string): string {
+	return createHash("sha256").update(sessionId).digest("hex")
 }
 
 /** The status line (count) plus one line per session (project and last-activity clock time). */

@@ -78,7 +78,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { firstLine } from "./monitor.ts"
-import { projectFromSessionsDir } from "./sessions.ts"
+import { createSessionScanCache, presenceSessionHash, projectFromSessionsDir } from "./sessions.ts"
 
 /** How often the report is refreshed by default. */
 export const SESSION_STATE_INTERVAL_MS = 30_000
@@ -192,6 +192,8 @@ export interface SessionStateScan {
 export interface SessionStateOptions {
 	nowMs?: number
 	thresholdMs?: number
+	/** When given, only sessions whose id is in this set are returned (herdr workspace scope). */
+	sessionIds?: ReadonlySet<string>
 }
 
 export interface SessionStateReader {
@@ -237,49 +239,100 @@ interface ParsedSession {
 
 const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, stalled: 2, idle: 3, advancing: 4 }
 
+export interface SessionStateReaderOptions {
+	/** TTL of the whole-scan cache; `0` or absent keeps the per-file cache only. */
+	scanCacheTtlMs?: number
+	/** Clock used by the scan cache when a scan does not supply `nowMs`. */
+	now?: () => number
+}
+
+interface SessionScanEntry {
+	folder: string
+	file: string
+	mtimeMs: number
+	parsed: ParsedSession
+}
+
+interface SessionScanSnapshot {
+	entries: SessionScanEntry[]
+	failures: SessionStoreFailure[]
+}
+
 /**
- * A reader with a per-file cache: a session file is parsed again only when its size or mtime changed, so a refresh
- * over a big store stats every file and reparses only the ones that moved.
+ * A reader with a per-file cache and an optional whole-scan TTL cache: within the TTL (and while the store directory
+ * mtime does not change) the previous walk is reused, so turn boundaries and monitor refreshes do not walk and stat
+ * the whole store again; a session file is parsed again only when its size or mtime changed.
  */
-export function createSessionStateReader(): SessionStateReader {
+export function createSessionStateReader(readerOptions: SessionStateReaderOptions = {}): SessionStateReader {
 	const cache = new Map<string, { size: number; mtimeMs: number; parsed: ParsedSession }>()
+	const scanCache =
+		readerOptions.scanCacheTtlMs !== undefined && readerOptions.scanCacheTtlMs > 0
+			? createSessionScanCache<SessionScanSnapshot>({ ttlMs: readerOptions.scanCacheTtlMs, now: readerOptions.now })
+			: undefined
 	return {
 		scan(root, options = {}) {
-			const nowMs = options.nowMs ?? Date.now()
+			const nowMs = options.nowMs ?? readerOptions.now?.() ?? Date.now()
 			const thresholdMs = options.thresholdMs ?? SESSION_STATE_STALL_MS
-			const failures: SessionStoreFailure[] = []
-			const sessions: SessionState[] = []
-			for (const group of listProjectGroups(root, failures)) {
-				for (const file of group.files) {
-					let stats: { size: number; mtimeMs: number }
-					try {
-						const stat = statSync(file)
-						stats = { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }
-					} catch (error) {
-						failures.push({ scope: scopeOf(group.folder, file), cause: causeOf(error) })
-						continue
-					}
-					let parsed = cache.get(file)
-					if (parsed === undefined || parsed.size !== stats.size || parsed.mtimeMs !== stats.mtimeMs) {
-						try {
-							const entry = parseSessionFile(file)
-							parsed = { ...stats, parsed: entry }
-							cache.set(file, parsed)
-						} catch (error) {
-							cache.delete(file)
-							failures.push({ scope: scopeOf(group.folder, file), cause: causeOf(error) })
-							continue
-						}
-					}
-					const state = stateOf(group.folder, file, stats.mtimeMs, parsed.parsed, { nowMs, thresholdMs })
-					// S14: a session without a persona entry is not listed and not counted anywhere.
-					if (state === undefined) continue
-					sessions.push(state)
-				}
-			}
-			return { sessions: sortSessions(sessions), failures }
+			const cached = scanCache?.get(root, nowMs)
+			if (cached !== undefined) return materialize(cached, nowMs, thresholdMs, options.sessionIds)
+			const snapshot = readSnapshot(root, cache)
+			scanCache?.set(root, snapshot, nowMs)
+			return materialize(snapshot, nowMs, thresholdMs, options.sessionIds)
 		},
 	}
+}
+
+/** Walks the store and parses every changed file, keeping the result as one reusable snapshot. */
+function readSnapshot(
+	root: string,
+	cache: Map<string, { size: number; mtimeMs: number; parsed: ParsedSession }>,
+): SessionScanSnapshot {
+	const failures: SessionStoreFailure[] = []
+	const entries: SessionScanEntry[] = []
+	for (const group of listProjectGroups(root, failures)) {
+		for (const file of group.files) {
+			let stats: { size: number; mtimeMs: number }
+			try {
+				const stat = statSync(file)
+				stats = { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }
+			} catch (error) {
+				failures.push({ scope: scopeOf(group.folder, file), cause: causeOf(error) })
+				continue
+			}
+			let parsed = cache.get(file)
+			if (parsed === undefined || parsed.size !== stats.size || parsed.mtimeMs !== stats.mtimeMs) {
+				try {
+					const entry = parseSessionFile(file)
+					parsed = { ...stats, parsed: entry }
+					cache.set(file, parsed)
+				} catch (error) {
+					cache.delete(file)
+					failures.push({ scope: scopeOf(group.folder, file), cause: causeOf(error) })
+					continue
+				}
+			}
+			entries.push({ folder: group.folder, file, mtimeMs: stats.mtimeMs, parsed: parsed.parsed })
+		}
+	}
+	return { entries, failures }
+}
+
+/** Computes the session states of one snapshot at the requested moment and threshold. */
+function materialize(
+	snapshot: SessionScanSnapshot,
+	nowMs: number,
+	thresholdMs: number,
+	sessionIds?: ReadonlySet<string>,
+): SessionStateScan {
+	const sessions: SessionState[] = []
+	for (const entry of snapshot.entries) {
+		const state = stateOf(entry.folder, entry.file, entry.mtimeMs, entry.parsed, { nowMs, thresholdMs })
+		// S14: a session without a persona entry is not listed and not counted anywhere.
+		if (state === undefined) continue
+		if (sessionIds !== undefined && !sessionIds.has(state.sessionId)) continue
+		sessions.push(state)
+	}
+	return { sessions: sortSessions(sessions), failures: snapshot.failures.map((failure) => ({ ...failure })) }
 }
 
 /** One scan with no cache: the pure reading of a store at a moment. */
