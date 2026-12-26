@@ -418,8 +418,8 @@ test("S2: the session profile binding selects the mode over the global active pr
 	})
 })
 
-test("S6: an unreadable mode degrades to one no disponible line with the cause and lets the turn close", async () => {
-	await withHarness({ profiles: "{ esto no es json" }, async (harness) => {
+test("S6: an unreadable mode degrades to one no disponible line with the cause and lets the turn close even with older running children", async () => {
+	await withHarness({ profiles: "{ esto no es json", tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
 		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
 		assert.equal(await harness.turnEnd(), undefined)
 		const line = degradations(harness).at(-1)?.message ?? ""
@@ -430,22 +430,24 @@ test("S6: an unreadable mode degrades to one no disponible line with the cause a
 
 // ---------------------------------------------------------------- S5: live subagents vs continue
 
-test("S5: a live advancing subagent suppresses the block; idle non-finished children never block or order continue; finished children demand executable subagent_continue", async () => {
+test("S1/S5: own work blocks even with older non-finished children; the quiet child only gets a send_message suggestion; finished children demand executable subagent_continue", async () => {
 	const idleAt = NOW - 10 * 60_000
 	await withHarness({ tasks: [{ id: "t-live", status: "running", lastActivityAt: NOW }] }, async (harness) => {
 		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
-		assert.equal(await harness.turnEnd(), undefined)
+		const content = String(injected(await harness.turnEnd()).content ?? "")
+		assert.match(content, /subagent_run/)
+		assert.match(content, /gentle-ai-worker/)
+		assert.match(content, /t-live/)
+		assert.doesNotMatch(content, /subagent_continue/)
 	})
 	await withHarness({ tasks: [{ id: "t-idle", status: "running", lastActivityAt: idleAt }] }, async (harness) => {
 		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
-		const result = (await harness.turnEnd()) as TurnEndResult | undefined
-		assert.notEqual(result?.continue, true)
-		const content = String(result?.entries?.at(-1)?.content ?? "")
+		const content = String(injected(await harness.turnEnd()).content ?? "")
 		assert.match(content, /subagent_send_message/)
 		assert.match(content, /urgent: true/)
 		assert.match(content, /t-idle/)
+		assert.match(content, /subagent_run/)
 		assert.doesNotMatch(content, /subagent_continue/)
-		assert.doesNotMatch(content, /subagent_run/)
 	})
 	await withHarness({ tasks: [{ id: "t-done", status: "completed", lastActivityAt: idleAt }] }, async (harness) => {
 		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
@@ -453,6 +455,53 @@ test("S5: a live advancing subagent suppresses the block; idle non-finished chil
 		assert.match(content, /subagent_continue/)
 		assert.match(content, /t-done/)
 		assert.doesNotMatch(content, /subagent_run/)
+	})
+})
+
+test("S2: a turn that launched subagent_run or subagent_continue is not blocked even with older running children", async () => {
+	for (const launch of ["subagent_run", "subagent_continue"] as const) {
+		await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+			await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+			await harness.emitTool(launch, { agent: "gentle-ai-worker", task: "delegate", task_id: "t-old" }, `call_${launch}`)
+			assert.equal(await harness.turnEnd(), undefined, `${launch} in the same turn must not block`)
+			assert.equal(degradations(harness).length, 0)
+		})
+	}
+})
+
+test("S1: subagent_send_message alone does not count as delegating the turn", async () => {
+	await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		await harness.emitTool("subagent_send_message", { task_id: "t-old", message: "ping" })
+		const content = String(injected(await harness.turnEnd()).content ?? "")
+		assert.match(content, /subagent_run/)
+		assert.match(content, /src\/a\.ts/)
+	})
+})
+
+test("S2: delegation in an earlier turn or before turn_start does not cover a later turn with own work", async () => {
+	await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+		await harness.emitTool("subagent_run", { agent: "gentle-ai-worker", task: "delegate" })
+		assert.equal(await harness.turnEnd(), undefined, "a turn with no delegable work closes")
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		const content = String(injected(await harness.turnEnd()).content ?? "")
+		assert.match(content, /subagent_run/)
+		assert.match(content, /src\/a\.ts/)
+	})
+	await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+		await harness.emitTool("subagent_run", { agent: "gentle-ai-worker", task: "delegate" })
+		await harness.pi.emit("turn_start", { type: "turn_start" }, harness.ctx)
+		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+		const content = String(injected(await harness.turnEnd()).content ?? "")
+		assert.match(content, /subagent_run/)
+	})
+})
+
+test("S3: a full-delegation turn with no delegable work closes even when older children are running", async () => {
+	await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+		await harness.emitTool("read", { path: "src/a.ts" })
+		assert.equal(await harness.turnEnd(), undefined)
+		assert.equal(degradations(harness).length, 0)
 	})
 })
 
@@ -478,7 +527,7 @@ test("S6: an unreadable task store degrades to no disponible and lets the turn c
 		assert.equal(await harness.turnEnd(), undefined)
 		assert.equal(degradations(harness).length, 0)
 	})
-	await withHarness({ extraEnv: { GENTLE_PI_AGENTS_CHILD: "1" } }, async (harness) => {
+	await withHarness({ extraEnv: { GENTLE_PI_AGENTS_CHILD: "1" }, tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
 		// Only an orchestrating session is guarded; a subagent child doing its own work is normal.
 		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
 		assert.equal(await harness.turnEnd(), undefined)

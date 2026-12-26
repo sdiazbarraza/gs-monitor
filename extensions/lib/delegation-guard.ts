@@ -188,6 +188,15 @@ export function observeToolEvent(
 	return observation
 }
 
+/** Tools whose `tool_execution_start` counts as launching delegation in the current turn (S2). */
+const DELEGATION_LAUNCH_TOOLS = new Set(["subagent_run", "subagent_continue"])
+
+/** Whether one real Pi `tool_execution_start` event launched delegation in the current turn. */
+export function isDelegationLaunchEvent(event: { toolName?: unknown }): boolean {
+	const toolName = textOf(event.toolName)
+	return toolName !== undefined && DELEGATION_LAUNCH_TOOLS.has(toolName)
+}
+
 // ---------------------------------------------------------------- profile/mode source
 
 /**
@@ -488,23 +497,25 @@ function runCalls(observations: readonly DelegationObservation[]): string[] {
 }
 
 /**
- * Decides the guard for one turn: no obligation when the mode is not full-delegation or when no delegable work was
- * observed. A non-finished child (`queued`, `running`, `waiting`) means the delegation already exists, so it never
- * blocks the turn and never orders `subagent_continue`; a quiet `running` child only gets a non-blocking
- * `subagent_send_message(... urgent: true)` suggestion with its concrete id. Only when no non-finished child covers
- * the work does the guard block: a finished child demands `subagent_continue` on its concrete id (executable), else
- * the observed work becomes one concrete `subagent_run` per profile (S5).
+ * Decides the guard for one turn: no obligation when the mode is not full-delegation, when delegation was launched in
+ * this same turn (`subagent_run`/`subagent_continue`), or when no delegable work was observed (S3/S4). A turn with
+ * delegable work and no delegation launched in it always blocks, regardless of older non-finished children (`queued`,
+ * `running`, `waiting`, S1): finished children demand `subagent_continue` on their most recent concrete id, otherwise
+ * the observed work becomes one concrete `subagent_run` per profile (S5). A quiet `running` child still gets the
+ * non-blocking `subagent_send_message(... urgent: true)` suggestion with its concrete id inside the blocked message.
  */
 export function delegationGuardDecision(options: {
 	observations: readonly DelegationObservation[]
 	mode: OrchestratorModeResolution
 	tasks: readonly SubagentTask[]
+	delegatedInTurn?: boolean
 	nowMs: number
 	thresholdMs?: number
 	command?: string
 }): DelegationGuardDecision | undefined {
 	const command = options.command ?? "session-monitor"
 	if (!options.mode.available || options.mode.mode !== "full-delegation") return undefined
+	if (options.delegatedInTurn === true) return undefined
 	const observations = options.observations.filter((observation) => observation.kind !== undefined)
 	if (observations.length === 0) return undefined
 	const evidence = evidenceLine(observations)
@@ -514,7 +525,9 @@ export function delegationGuardDecision(options: {
 		`evidencia observada: ${evidence}`,
 	]
 	const nonFinished = [...options.tasks].filter((task) => NON_FINISHED_TASK_STATUSES.has(task.status))
+	const unfinishedLines: string[] = []
 	if (nonFinished.length > 0) {
+		unfinishedLines.push(`subagentes no terminados de esta sesión: ${nonFinished.map((task) => task.id).join(", ")}`)
 		const stalled = new Set(
 			watchSubagentTasks(nonFinished, {
 				nowMs: options.nowMs,
@@ -523,33 +536,14 @@ export function delegationGuardDecision(options: {
 				.filter((watch) => watch.stalled)
 				.map((watch) => watch.task.id),
 		)
-		if (stalled.size === 0) return undefined
 		const quiet = nonFinished
 			.filter((task) => stalled.has(task.id))
 			.sort((left, right) => right.lastActivityMs - left.lastActivityMs || left.id.localeCompare(right.id))
-		const candidate = quiet[0]
-		if (candidate === undefined) return undefined
-		const message = `Retomar el trabajo pendiente (${observedSummary(observations)})`
-		const action = `subagent_send_message({ task_id: ${JSON.stringify(candidate.id)}, message: ${JSON.stringify(message)}, urgent: true })`
-		return {
-			content: [
-				`${command} · full-delegation: la sesión ya tiene subagentes no terminados; no se bloquea el turno`,
-				...sharedHeader,
-				`subagentes no terminados de esta sesión: ${nonFinished.map((task) => task.id).join(", ")}`,
-				`si el subagente ${candidate.id} está quieto y querés intervenir: ${action}`,
-			].join("\n"),
-			block: false,
-			details: {
-				gsMonitor: {
-					kind: "delegation-guard",
-					action: "send_message",
-					taskId: candidate.id,
-					orchestratorMode: options.mode.mode,
-					profileName: options.mode.profileName,
-					evidence,
-					nonBlocking: true,
-				},
-			},
+		const quietCandidate = quiet[0]
+		if (quietCandidate !== undefined) {
+			const message = `Retomar el trabajo pendiente (${observedSummary(observations)})`
+			const action = `subagent_send_message({ task_id: ${JSON.stringify(quietCandidate.id)}, message: ${JSON.stringify(message)}, urgent: true })`
+			unfinishedLines.push(`si el subagente ${quietCandidate.id} está quieto y querés intervenir: ${action}`)
 		}
 	}
 	const children = [...options.tasks]
@@ -558,6 +552,7 @@ export function delegationGuardDecision(options: {
 	const header = [
 		`${command} · full-delegation: el orquestador hizo trabajo delegable por sí mismo; no cierres el turno sin delegar`,
 		...sharedHeader,
+		...unfinishedLines,
 	]
 	const candidate = children[0]
 	if (candidate !== undefined) {
