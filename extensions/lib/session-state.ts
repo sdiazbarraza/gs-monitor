@@ -76,7 +76,9 @@
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { basename, join, resolve } from "node:path"
+import type { HerdrActivityTracker, HerdrPaneSession, HerdrReadResult } from "./herdr-socket.ts"
+import { parseHerdrTitle } from "./herdr-socket.ts"
 import { firstLine } from "./monitor.ts"
 import { createSessionScanCache, presenceSessionHash, projectFromSessionsDir } from "./sessions.ts"
 
@@ -128,6 +130,8 @@ export interface SessionQuestion {
 export interface SessionState {
 	/** The persona of the session, as the persona package persisted it: the persona `id`. */
 	persona: string
+	/** The herdr pane this session was read from, when the socket snapshot was the source (S1). */
+	paneId?: string
 	/** The project label: the session folder without its dashes. */
 	project: string
 	/** The project folder name as it appears in the store. */
@@ -177,7 +181,9 @@ export function tabWorktreeOf(session: Pick<SessionState, "worktree" | "cwd">): 
  * let a recorded worktree root override a differing cwd, so a session that lacks the worktree custom entry is still
  * grouped with the newer live session of the same worktree.
  */
-export function worktreeKeyOf(session: Pick<SessionState, "worktree" | "cwd">): string {
+export function worktreeKeyOf(session: Pick<SessionState, "worktree" | "cwd" | "paneId">): string {
+	const paneId = session.paneId?.trim()
+	if (paneId !== undefined && paneId.length > 0) return `pane:${paneId}`
 	const cwd = session.cwd?.trim()
 	if (cwd !== undefined && cwd.length > 0) return cwd
 	const worktree = session.worktree?.trim()
@@ -215,7 +221,7 @@ export function liveReportSessions(
 			: sessions.filter((session) => liveHashes.has(presenceSessionHash(session.sessionId)))
 	const newestByWorktree = new Map<string, SessionState>()
 	for (const session of candidates) {
-		const key = session.cwd ?? session.worktree ?? session.folder ?? "desconocido"
+		const key = session.paneId !== undefined ? worktreeKeyOf(session) : (session.cwd ?? session.worktree ?? session.folder ?? "desconocido")
 		const current = newestByWorktree.get(key)
 		if (
 			current === undefined ||
@@ -400,6 +406,146 @@ function materialize(
 /** One scan with no cache: the pure reading of a store at a moment. */
 export function scanSessionStates(root: string, options: SessionStateOptions = {}): SessionStateScan {
 	return createSessionStateReader().scan(root, options)
+}
+
+export interface HerdrSessionStatesOptions {
+	panes: readonly HerdrPaneSession[]
+	/** Store sessions still read for the last assistant text, pending questions and notice records (S5). */
+	storeSessions: readonly SessionState[]
+	activity: HerdrActivityTracker
+	nowMs: number
+	thresholdMs: number
+}
+
+/**
+ * The live sessions as herdr's socket snapshot describes them: one entry per pane, joined by cwd to its Gentle Shell
+ * store session so the last assistant text, pending question and notice identity stay available (S1, S2, S5).
+ */
+export function sessionStatesFromHerdr(options: HerdrSessionStatesOptions): SessionState[] {
+	const states: SessionState[] = []
+	const usedStoreSessions = new Set<string>()
+	for (const pane of options.panes) {
+		const title = parseHerdrTitle(pane.terminal_title)
+		const matched = storeSessionForPane(pane, options.storeSessions, usedStoreSessions, title.persona)
+		if (matched !== undefined) usedStoreSessions.add(matched.sessionId)
+		const lastActivityMs = options.activity.observe(pane, matched?.lastActivityMs, options.nowMs)
+		const idleMs = Math.max(0, options.nowMs - lastActivityMs)
+		const phase = herdrPhase(pane, matched, idleMs, options.thresholdMs)
+		const cwd = pane.foreground_cwd ?? pane.cwd ?? matched?.cwd
+		const question = phase === "pending" ? matched?.question : undefined
+		const defect = phase === "defect" ? matched?.defect : undefined
+		states.push({
+			persona: title.persona ?? matched?.persona ?? "sin persona",
+			paneId: pane.pane_id,
+			project: title.topic ?? matched?.project ?? (cwd === undefined ? "sin proyecto" : basename(cwd) || "sin proyecto"),
+			folder: matched?.folder ?? "",
+			file: matched?.file ?? `herdr:${pane.pane_id}`,
+			sessionId: matched?.sessionId ?? `herdr:${pane.pane_id}`,
+			cwd,
+			worktree: matched?.worktree,
+			task: matched?.task ?? title.topic,
+			openTool: matched?.openTool,
+			lastStep: matched?.lastStep,
+			lastAssistant: matched?.lastAssistant,
+			lastTurnText: matched?.lastTurnText,
+			turnUsedOrchestratorSend: matched?.turnUsedOrchestratorSend,
+			lastAssistantEntryKey: matched?.lastAssistantEntryKey,
+			questionTool: question === undefined && defect === undefined ? undefined : matched?.questionTool,
+			lastActivityMs,
+			idleMs,
+			minutes: Math.floor(idleMs / 60_000),
+			phase,
+			question,
+			defect,
+			defectQuestion: phase === "defect" ? matched?.defectQuestion : undefined,
+		})
+	}
+	return sortSessions(states)
+}
+
+function storeSessionForPane(
+	pane: HerdrPaneSession,
+	sessions: readonly SessionState[],
+	used: ReadonlySet<string>,
+	persona: string | undefined,
+): SessionState | undefined {
+	const wanted = new Set<string>()
+	for (const raw of [pane.foreground_cwd, pane.cwd]) {
+		const path = canonicalCwd(raw)
+		if (path !== undefined) wanted.add(path)
+	}
+	if (wanted.size === 0) return undefined
+	let newest: SessionState | undefined
+	for (const session of sessions) {
+		if (used.has(session.sessionId)) continue
+		const cwd = canonicalCwd(session.cwd)
+		if (cwd === undefined || !wanted.has(cwd)) continue
+		// A pane whose title names a persona never borrows the store session of another persona.
+		if (persona !== undefined && session.persona.toLowerCase() !== persona) continue
+		if (newest === undefined || session.sessionId > newest.sessionId) newest = session
+	}
+	return newest
+}
+
+function canonicalCwd(value: string | undefined): string | undefined {
+	const trimmed = value?.trim()
+	if (trimmed === undefined || trimmed.length === 0) return undefined
+	try {
+		return resolve(trimmed)
+	} catch {
+		return trimmed
+	}
+}
+
+function herdrPhase(
+	pane: HerdrPaneSession,
+	matched: SessionState | undefined,
+	idleMs: number,
+	thresholdMs: number,
+): SessionPhase {
+	// Waiting-for-input detection is not exposed by the socket and stays on the store path (issue #45).
+	if (matched?.phase === "pending" || matched?.phase === "defect") return matched.phase
+	const status = pane.agent_status?.toLowerCase()
+	if (status === "working") return "advancing"
+	if (status === "idle" || status === "done" || status === "blocked") return "idle"
+	if (idleMs < thresholdMs) return "advancing"
+	return matched?.openTool === undefined ? "idle" : "stalled"
+}
+
+/**
+ * Applies one herdr socket read to the store scan the monitors already have: the socket panes replace the session
+ * list when the snapshot answers, the store scan stays unchanged outside herdr, and an unavailable socket keeps the
+ * store scan plus one `socket de herdr` failure with its cause (S4, S6).
+ */
+export function applyHerdrSessions(options: {
+	herdr: HerdrReadResult
+	storeScan: SessionStateScan
+	nowMs: number
+	thresholdMs: number
+	activity: HerdrActivityTracker
+}): { scan: SessionStateScan; herdrActive: boolean; failure?: SessionStoreFailure } {
+	const herdr = options.herdr
+	if (herdr.status === "outside") return { scan: options.storeScan, herdrActive: false }
+	if (herdr.status === "unavailable") {
+		return {
+			scan: options.storeScan,
+			herdrActive: false,
+			failure: { scope: "socket de herdr", cause: herdr.cause },
+		}
+	}
+	return {
+		scan: {
+			sessions: sessionStatesFromHerdr({
+				panes: herdr.panes,
+				storeSessions: options.storeScan.sessions,
+				activity: options.activity,
+				nowMs: options.nowMs,
+				thresholdMs: options.thresholdMs,
+			}),
+			failures: options.storeScan.failures,
+		},
+		herdrActive: true,
+	}
 }
 
 /**
