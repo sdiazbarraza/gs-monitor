@@ -1,0 +1,207 @@
+/**
+ * Read-only view of herdr's live panes over its socket API.
+ *
+ * herdr already knows the live panes: `herdr api snapshot` (and `herdr pane list`) answer over the socket with one
+ * record per pane. Reading that snapshot replaces scanning Gentle Shell's session store as the source of live
+ * sessions. The socket is only read, never written: the monitor only runs the read-only `api snapshot` command of
+ * the herdr binary, and the binary and socket path come from the environment herdr exports to every pane.
+ *
+ * Detection is explicit: `HERDR_SOCKET_PATH` (or `HERDR_ENV=1` with the default socket location) signals that the
+ * socket is the session source. Outside herdr none of that is present and the caller keeps its store-scan path
+ * unchanged. Inside herdr a missing or unreadable socket degrades to an unavailable result with its cause so the
+ * caller reports one `no disponible` line and never breaks the session.
+ */
+
+import { statSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
+import { readIntervalMs, type MonitorEnv } from "./env.ts"
+import type { Exec } from "./exec.ts"
+
+/** Socket path herdr exports to every pane. */
+export const HERDR_SOCKET_ENV = "HERDR_SOCKET_PATH"
+/** herdr binary override; defaults to `herdr` on PATH. */
+export const HERDR_BIN_ENV = "HERDR_BIN_PATH"
+/** Timeout of the read-only `herdr api snapshot` call. */
+export const HERDR_SNAPSHOT_TIMEOUT_ENV = "GS_MONITOR_HERDR_TIMEOUT_MS"
+export const HERDR_SNAPSHOT_TIMEOUT_MS = 5_000
+
+/** Per-pane fields the herdr snapshot exposes (S2). */
+export interface HerdrPaneSession {
+	pane_id: string
+	tab_id: string | undefined
+	workspace_id: string | undefined
+	agent: string | undefined
+	agent_status: string | undefined
+	cwd: string | undefined
+	foreground_cwd: string | undefined
+	terminal_title: string | undefined
+	revision: number | undefined
+	state_change_seq: number | undefined
+}
+
+export type HerdrReadResult =
+	| { status: "outside" }
+	| { status: "ok"; panes: HerdrPaneSession[]; socketPath: string; workspace: string | undefined }
+	| { status: "unavailable"; cause: string; socketPath: string }
+
+/** The socket path herdr exports, or undefined outside herdr's socket environment. */
+export function herdrSocketPath(options: { env?: MonitorEnv; homeDir?: string } = {}): string | undefined {
+	const raw = options.env?.[HERDR_SOCKET_ENV]?.trim()
+	if (raw !== undefined && raw.length > 0) return resolve(raw)
+	if (options.env?.HERDR_ENV?.trim() === "1") {
+		return join(options.homeDir ?? options.env?.HOME?.trim() ?? homedir(), ".config", "herdr", "herdr.sock")
+	}
+	return undefined
+}
+
+/** The herdr binary: `HERDR_BIN_PATH` when set, else `herdr` from PATH. */
+export function herdrBinary(env?: MonitorEnv): string {
+	const raw = env?.[HERDR_BIN_ENV]?.trim()
+	return raw !== undefined && raw.length > 0 ? raw : "herdr"
+}
+
+/** The workspace scope already derived from `HERDR_WORKSPACE_ID`; undefined outside a workspace. */
+export function herdrWorkspaceId(env?: MonitorEnv): string | undefined {
+	const raw = env?.HERDR_WORKSPACE_ID?.trim()
+	return raw !== undefined && raw.length > 0 ? raw : undefined
+}
+
+/** `herdr api snapshot`: the snapshot carries `agents` and `panes`; fields are merged per `pane_id`. */
+export function parseHerdrSnapshot(stdout: string): HerdrPaneSession[] {
+	const payload = parseEnvelope(stdout)
+	const snapshot = recordOf(payload.snapshot ?? payload)
+	const agents = arrayOf(snapshot.agents)
+	const panes = arrayOf(snapshot.panes)
+	return mergePanes(panes, agents)
+}
+
+/** `herdr pane list`: the panes array directly under `result`. */
+export function parseHerdrPaneList(stdout: string): HerdrPaneSession[] {
+	const payload = parseEnvelope(stdout)
+	const panes = arrayOf(payload.panes ?? recordOf(payload.snapshot).panes)
+	return mergePanes(panes, [])
+}
+
+/**
+ * Reads the live panes once over the socket API. It never throws: a socket that is absent inside herdr or a call
+ * that fails comes back as `unavailable` with its cause, and outside herdr as `outside`.
+ */
+export async function readHerdrSessions(options: {
+	env?: MonitorEnv
+	exec: Exec
+	cwd?: string
+	homeDir?: string
+}): Promise<HerdrReadResult> {
+	const socketPath = herdrSocketPath({ env: options.env, homeDir: options.homeDir })
+	if (socketPath === undefined) return { status: "outside" }
+	try {
+		statSync(socketPath)
+	} catch (error) {
+		const cause = error instanceof Error ? error.message : String(error)
+		return { status: "unavailable", cause: `${socketPath}: ${cause}`, socketPath }
+	}
+	const timeoutMs = readIntervalMs(options.env, HERDR_SNAPSHOT_TIMEOUT_ENV, HERDR_SNAPSHOT_TIMEOUT_MS)
+	let result
+	try {
+		result = await options.exec(herdrBinary(options.env), ["api", "snapshot"], {
+			cwd: options.cwd ?? process.cwd(),
+			timeoutMs,
+		})
+	} catch (error) {
+		const cause = error instanceof Error ? error.message : String(error)
+		return { status: "unavailable", cause: `${socketPath}: ${cause}`, socketPath }
+	}
+	const failure =
+		result.error?.timedOut === true
+			? `herdr api snapshot agotó el tiempo (${timeoutMs} ms)`
+			: result.status !== 0
+				? firstLineOf(result.stderr) ?? result.error?.message ?? `herdr api snapshot terminó con código ${String(result.status)}`
+				: undefined
+	if (failure !== undefined) return { status: "unavailable", cause: `${socketPath}: ${failure}`, socketPath }
+	let panes: HerdrPaneSession[]
+	try {
+		panes = parseHerdrSnapshot(result.stdout)
+	} catch (error) {
+		const cause = error instanceof Error ? error.message : String(error)
+		return { status: "unavailable", cause: `${socketPath}: ${cause}`, socketPath }
+	}
+	const workspace = herdrWorkspaceId(options.env)
+	const scoped = workspace === undefined ? panes : panes.filter((pane) => pane.workspace_id === workspace)
+	return { status: "ok", panes: scoped, socketPath, workspace }
+}
+
+function parseEnvelope(stdout: string): Record<string, unknown> {
+	const parsed = JSON.parse(stdout) as unknown
+	const record = recordOf(parsed)
+	const error = record.error as Record<string, unknown> | undefined
+	if (error !== undefined && error !== null && typeof error === "object") {
+		const message = typeof error.message === "string" ? error.message : "error sin mensaje"
+		throw new Error(`herdr respondió error: ${message}`)
+	}
+	if (record.result !== undefined && record.result !== null && typeof record.result === "object") {
+		return record.result as Record<string, unknown>
+	}
+	return record
+}
+
+function mergePanes(
+	panes: Record<string, unknown>[],
+	agents: Record<string, unknown>[],
+): HerdrPaneSession[] {
+	const byPane = new Map<string, Record<string, unknown>>()
+	for (const entry of [...panes, ...agents]) {
+		const paneId = textOf(entry.pane_id)
+		if (paneId === undefined) continue
+		const current = byPane.get(paneId) ?? {}
+		const merged: Record<string, unknown> = { ...current }
+		for (const [key, value] of Object.entries(entry)) {
+			if (value !== undefined && value !== null) merged[key] = value
+		}
+		byPane.set(paneId, merged)
+	}
+	const sessions: HerdrPaneSession[] = []
+	for (const [paneId, entry] of byPane) {
+		sessions.push({
+			pane_id: paneId,
+			tab_id: textOf(entry.tab_id),
+			workspace_id: textOf(entry.workspace_id),
+			agent: textOf(entry.agent),
+			agent_status: textOf(entry.agent_status),
+			cwd: textOf(entry.cwd),
+			foreground_cwd: textOf(entry.foreground_cwd),
+			terminal_title: textOf(entry.terminal_title),
+			revision: numberOrUndefined(entry.revision),
+			state_change_seq: numberOrUndefined(entry.state_change_seq),
+		})
+	}
+	return sessions
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+}
+
+function arrayOf(value: unknown): Record<string, unknown>[] {
+	if (!Array.isArray(value)) return []
+	return value
+		.filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object" && !Array.isArray(entry))
+}
+
+function textOf(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	const trimmed = value.trim()
+	return trimmed.length > 0 ? trimmed : undefined
+}
+
+function numberOrUndefined(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function firstLineOf(text: string): string | undefined {
+	const line = text
+		.split("\n")
+		.map((entry) => entry.trim())
+		.find((entry) => entry.length > 0)
+	return line
+}
