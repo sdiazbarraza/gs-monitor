@@ -38,7 +38,8 @@
 
 import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
-import type { MonitorEnv } from "./env.ts"
+import { readIntervalMs, type MonitorEnv } from "./env.ts"
+import { issueNumberOf } from "./idle-notice.ts"
 import { firstLine, sessionMessage } from "./monitor.ts"
 import { isRddConsent } from "./prompt-watch.ts"
 import type { SessionPhase, SessionState } from "./session-state.ts"
@@ -52,11 +53,26 @@ export const PROGRESS_RECORD_SCHEMA = "gs-monitor.progress/v1"
 /** The custom-message type the report is delivered as, so the orchestrator can tell it from a peer's message. */
 export const PROGRESS_MESSAGE_TYPE = "gs-monitor.progress"
 
+/** S9: the periodic state report is one message headed `[session-monitor]`, like the `[pr-monitor]` list. */
+export const SESSION_REPORT_MESSAGE_TYPE = "gs-monitor.session-report"
+export const SESSION_REPORT_HEADER = "[session-monitor]"
+
 /** Root of the progress records; defaults to `<sessions root>/.gs-monitor/progress`. */
 export const PROGRESS_DIR_ENV = "GS_MONITOR_PROGRESS_DIR"
 
 /** A record older than this is the ghost of a session that stopped publishing; it is not delivered. */
 export const PROGRESS_MAX_AGE_MS = 30 * 60_000
+
+/** S7: even with an unchanged state, the report is refreshed and delivered again every this often. */
+export const PROGRESS_REPEAT_MS = 2 * 60_000
+
+/** Override of the periodic report interval (S7). */
+export const PROGRESS_REPEAT_ENV = "GS_MONITOR_PROGRESS_REPEAT_MS"
+
+/** The periodic report interval configured for this activation (S7); an invalid value falls back to the default. */
+export function readProgressRepeatMs(env?: MonitorEnv): number {
+	return readIntervalMs(env, PROGRESS_REPEAT_ENV, PROGRESS_REPEAT_MS)
+}
 
 const RECORD_SUFFIX = ".json"
 
@@ -80,6 +96,10 @@ export interface ProgressState {
 	worktree: string | undefined
 	/** S22: the session is blocked on a decision (a question, or any open blocking prompt). */
 	waiting: boolean
+	/** S9: the branch of the session worktree, from read-only git evidence, when known. */
+	branch?: string
+	/** S9: the issue number parsed from the worktree or cwd path, when present. */
+	issue?: number
 	/** Stable identity of the state: the delivery key. */
 	signature: string
 }
@@ -153,7 +173,7 @@ export function delegationOf(session: SessionState, index: Map<string, Delegatio
 export function progressStateOf(
 	session: SessionState,
 	delegation: Delegation | undefined,
-	options: { openPrompt?: boolean } = {},
+	options: { openPrompt?: boolean; branch?: string } = {},
 ): ProgressState {
 	// The open call is where the session is now; an answered one is the step it came from; the task record is the
 	// fallback the store keeps when the session file records no call at all.
@@ -178,13 +198,26 @@ export function progressStateOf(
 		waiting,
 		signature: "",
 	}
+	const branch = options.branch?.trim()
+	if (branch !== undefined && branch.length > 0) state.branch = firstLine(branch)
+	const issue = issueNumberOf(session.worktree) ?? issueNumberOf(session.cwd)
+	if (issue !== undefined) state.issue = issue
 	state.signature = signatureOf(state)
 	return state
 }
 
-/** The delivery key: what S22 names, plus the phase. Minutes and clocks are deliberately not part of it. */
+/** The delivery key: what S22 names, plus the phase, branch and issue. Minutes and clocks are not part of it. */
 function signatureOf(state: ProgressState): string {
-	return [state.persona, state.project, state.task, state.lastStep, state.phase, state.waiting ? "waiting" : "free"].join("|")
+	return [
+		state.persona,
+		state.project,
+		state.task,
+		state.lastStep,
+		state.phase,
+		state.waiting ? "waiting" : "free",
+		state.branch ?? "",
+		state.issue === undefined ? "" : `#${state.issue}`,
+	].join("|")
 }
 
 /** The record of one state, addressed to its orchestrator. */
@@ -205,12 +238,23 @@ export function progressRecordOf(
 
 /**
  * Publishes one report, and answers whether it was written: a record whose signature is already stored is left
- * untouched, so one state change is one write and one delivery downstream.
+ * untouched inside the repeat window, so one state change is one write and one delivery downstream. Once the repeat
+ * window elapses (S7) the unchanged record is refreshed so its minutes and clock stay fresh for the periodic report.
  */
-export function publishProgressRecord(root: string, record: ProgressRecord): boolean {
+export function publishProgressRecord(
+	root: string,
+	record: ProgressRecord,
+	options: { repeatMs?: number } = {},
+): boolean {
 	const file = recordPath(root, record.sessionId)
 	const stored = readRecord(file)
-	if (stored !== undefined && stored.signature === record.signature && stored.orchestratorSessionId === record.orchestratorSessionId) {
+	const repeatMs = options.repeatMs ?? PROGRESS_REPEAT_MS
+	if (
+		stored !== undefined &&
+		stored.signature === record.signature &&
+		stored.orchestratorSessionId === record.orchestratorSessionId &&
+		record.updatedAtMs - stored.updatedAtMs < repeatMs
+	) {
 		return false
 	}
 	mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -336,6 +380,37 @@ const PHASE_LABELS: Record<Exclude<SessionPhase, "stalled">, string> = {
 	defect: "defecto",
 }
 
+/**
+ * S9: the periodic state report delivered as one `[session-monitor]` message, the same list shape `pr-monitor` uses:
+ * a header count and one line per session with its structured fields — persona, worktree, branch, issue, task,
+ * state/phase, whether it waits for a decision, minutes and last step. The body excludes the bracketed header; the
+ * caller prepends `[session-monitor]` and a blank line.
+ */
+export function formatSessionReport(records: readonly ProgressRecord[], command = "session-monitor"): string {
+	const sorted = [...records].sort(
+		(left, right) => left.persona.localeCompare(right.persona) || left.sessionId.localeCompare(right.sessionId),
+	)
+	const count = sorted.length
+	const lines = [`${command} · ${count} ${count === 1 ? "sesión" : "sesiones"}`]
+	for (const record of sorted) {
+		lines.push(
+			[
+				`persona: ${record.persona}`,
+				`worktree: ${record.worktree ?? record.cwd}`,
+				`rama: ${record.branch ?? "no disponible"}`,
+				`issue: ${record.issue === undefined ? "no disponible" : `#${record.issue}`}`,
+				`tarea: «${record.task}»`,
+				`estado: ${phaseLabel(record.phase)}`,
+				`espera decisión: ${record.waiting ? "sí" : "no"}`,
+				`minutos: ${record.minutes}`,
+				`último paso: ${record.lastStep}`,
+				`sesión: ${record.sessionId}`,
+			].join(" · "),
+		)
+	}
+	return lines.join("\n")
+}
+
 function recordPath(root: string, sessionId: string): string {
 	const name = sessionId.replace(/[^A-Za-z0-9._-]/g, "_")
 	return join(root, `${name.length > 0 ? name : "sin-id"}${RECORD_SUFFIX}`)
@@ -373,6 +448,8 @@ function readRecord(file: string): ProgressRecord | undefined {
 		cwd: text(record.cwd) ?? "desconocido",
 		worktree: text(record.worktree),
 		waiting: record.waiting === true,
+		...(text(record.branch) === undefined ? {} : { branch: text(record.branch) }),
+		...(typeof record.issue === "number" && Number.isSafeInteger(record.issue) && record.issue > 0 ? { issue: record.issue } : {}),
 		signature,
 		updatedAtMs,
 	}
