@@ -104,7 +104,11 @@ const LONGEST_TASK = 80
 /** The report never paints more than this many live session lines; the rest are counted in the omitted line. */
 export const MAX_REPORTED_SESSIONS = 5
 
-export type SessionPhase = "advancing" | "idle" | "stalled" | "pending" | "defect"
+/**
+ * The phases of a live session: `waiting` is a live session that ended its turn with assistant text and no open
+ * call, so it is waiting for human input even while its file is still fresh.
+ */
+export type SessionPhase = "advancing" | "idle" | "stalled" | "pending" | "defect" | "waiting"
 
 export interface SessionChoice {
 	label: string
@@ -297,9 +301,11 @@ interface ParsedSession {
 	turnUsedOrchestratorSend: boolean
 	/** S6: identity of the entry carrying that turn's last assistant text. */
 	lastAssistantEntryKey: string | undefined
+	/** The last active message is assistant text with no open call: the session is waiting for input. */
+	waitingForInput: boolean
 }
 
-const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, stalled: 2, idle: 3, advancing: 4 }
+const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, waiting: 2, stalled: 3, idle: 4, advancing: 5 }
 
 export interface SessionStateReaderOptions {
 	/** TTL of the whole-scan cache; `0` or absent keeps the per-file cache only. */
@@ -479,6 +485,7 @@ function sessionLine(session: SessionState): string {
 
 const PHASE_LABEL: Record<Exclude<SessionPhase, "stalled">, string> = {
 	advancing: "avanzando",
+	waiting: "esperando input",
 	idle: "en idle",
 	pending: "pendiente",
 	defect: "defecto",
@@ -565,11 +572,13 @@ function stateOf(
 			? ask.defect === undefined
 				? "pending"
 				: "defect"
-			: idleMs < options.thresholdMs
-				? "advancing"
-				: parsed.openTool === undefined
-					? "idle"
-					: "stalled"
+			: parsed.waitingForInput
+				? "waiting"
+				: idleMs < options.thresholdMs
+					? "advancing"
+					: parsed.openTool === undefined
+						? "idle"
+						: "stalled"
 	const state: SessionState = {
 		persona: parsed.personaId,
 		project: folder.length === 0 ? "sin proyecto" : projectFromSessionsDir(folder),
@@ -687,6 +696,7 @@ function parseSessionFile(file: string): ParsedSession {
 		lastTurnText: undefined,
 		turnUsedOrchestratorSend: false,
 		lastAssistantEntryKey: undefined,
+		waitingForInput: false,
 	}
 	const results = new Set<string>()
 	for (const entry of entries) {
@@ -698,6 +708,7 @@ function parseSessionFile(file: string): ParsedSession {
 	// S6: the assistant text of the current turn and whether that turn already reached the orchestrator.
 	let turnTexts: string[] = []
 	let turnUsedSend = false
+	let turnEndedAtAssistant = false
 	const calls: { entryId: string; callId: string; tool: string; args: unknown }[] = []
 	for (const entry of entries) {
 		const id = typeof entry.id === "string" ? entry.id : undefined
@@ -733,15 +744,24 @@ function parseSessionFile(file: string): ParsedSession {
 			// A new user message opens a new turn: the previous reply is no longer the turn's answer.
 			turnTexts = []
 			turnUsedSend = false
+			turnEndedAtAssistant = false
 			parsed.lastAssistantEntryKey = undefined
 			continue
 		}
+		if (message.role === "toolResult") {
+			// A tool result keeps the agent working: the session is not waiting for human input.
+			turnEndedAtAssistant = false
+			continue
+		}
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue
+		let assistantHasText = false
+		let assistantHasToolCall = false
 		for (const part of message.content as Record<string, unknown>[]) {
 			if (part === null || typeof part !== "object") continue
 			if (part.type === "text") {
 				const raw = typeof part.text === "string" ? part.text.trim() : ""
 				if (raw.length > 0) {
+					assistantHasText = true
 					turnTexts.push(raw)
 					parsed.lastAssistantEntryKey = id
 				}
@@ -750,6 +770,7 @@ function parseSessionFile(file: string): ParsedSession {
 				continue
 			}
 			if (part.type !== "toolCall") continue
+			assistantHasToolCall = true
 			const callId = typeof part.id === "string" ? part.id : undefined
 			const tool = typeof part.name === "string" ? part.name : undefined
 			if (callId === undefined || tool === undefined) continue
@@ -759,6 +780,8 @@ function parseSessionFile(file: string): ParsedSession {
 			if (results.has(callId)) continue
 			calls.push({ entryId: id ?? "", callId, tool, args: part.arguments })
 		}
+		// Only an assistant message that closes its turn with text and no tool call waits for human input.
+		turnEndedAtAssistant = assistantHasText && !assistantHasToolCall
 	}
 	const last = calls.at(-1)
 	if (last !== undefined) {
@@ -767,6 +790,7 @@ function parseSessionFile(file: string): ParsedSession {
 	}
 	parsed.lastTurnText = turnTexts.length === 0 ? undefined : turnTexts.join(" ")
 	parsed.turnUsedOrchestratorSend = turnUsedSend
+	parsed.waitingForInput = turnEndedAtAssistant && parsed.openAsk === undefined && parsed.openTool === undefined
 	return parsed
 }
 

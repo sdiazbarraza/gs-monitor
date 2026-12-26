@@ -502,9 +502,10 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				const activityChanged = previous !== undefined && previous !== session.lastActivityMs
 				const stuck = session.phase === "idle" || session.phase === "stalled"
 				// S1: a session blocked on an open question also needs a notice, so a live lease keeps its heartbeat while
-				// it waits for the answer.
+				// it waits for the answer; a session waiting for input keeps its lease alive too.
 				const blocked = session.phase === "pending" || session.phase === "defect"
-				const needsNotice = stuck || blocked
+				const waitingInput = session.phase === "waiting"
+				const needsNotice = stuck || blocked || waitingInput
 				const fresh = nowMs - session.lastActivityMs <= leaseTtlMs
 				const presenceLive = presence?.sessionHashes.has(presenceSessionHash(id)) === true
 				// With Gentle Shell's presence store available, a fresh presence heartbeat is real process liveness and
@@ -583,7 +584,25 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				candidates.push(candidate)
 				continue
 			}
-			if (stuck) {
+			// S8: a session working on a delegated or orchestrated task reports a progress heartbeat every N minutes;
+			// when the delegated task finished, that heartbeat is final and becomes a blocking obligation.
+			const taskFinished = delegation?.task !== undefined && FINISHED_TASK_STATUSES.has(delegation.task.status)
+			const waitingInput = session.phase === "waiting"
+			// S1-S3/S7: a live session that ended its turn with assistant text and no open call is waiting for input;
+			// its notice carries that final text and takes precedence over the periodic heartbeat. A finished delegated
+			// task keeps its final blocking heartbeat (S8) and preserves the final assistant text as replyText.
+			if (waitingInput && !taskFinished && session.lastTurnText !== undefined && session.turnUsedOrchestratorSend !== true) {
+				const waitingNotice: NoticeCandidate = {
+					session,
+					orchestratorSessionId,
+					kind: "reply",
+					replyText: session.lastTurnText,
+				}
+				if (session.lastAssistantEntryKey !== undefined) waitingNotice.replyKey = session.lastAssistantEntryKey
+				candidates.push(waitingNotice)
+				continue
+			}
+			if (stuck && !waitingInput) {
 				// S6: an idle session that ended its turn without orchestrator_send_message carries its last reply.
 				if (session.phase === "idle" && session.lastTurnText !== undefined && session.turnUsedOrchestratorSend !== true) {
 					const reply: NoticeCandidate = { session, orchestratorSessionId, kind: "reply", replyText: session.lastTurnText }
@@ -595,15 +614,13 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
 				continue
 			}
-			// S8: a session working on a delegated or orchestrated task reports a progress heartbeat every N minutes;
-			// when the delegated task finished, that heartbeat is final and becomes a blocking obligation.
-			const taskFinished = delegation?.task !== undefined && FINISHED_TASK_STATUSES.has(delegation.task.status)
 			const heartbeat: NoticeCandidate = {
 				session,
 				orchestratorSessionId,
 				kind: "heartbeat",
 				heartbeatAtMs: heartbeatBucket,
 			}
+			if (waitingInput && session.lastTurnText !== undefined) heartbeat.replyText = session.lastTurnText
 			if (taskFinished) heartbeat.finished = true
 			candidates.push(heartbeat)
 		}
