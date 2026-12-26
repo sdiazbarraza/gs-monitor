@@ -183,6 +183,7 @@ export function progressStateOf(
 	const waiting =
 		session.phase === "pending" ||
 		session.phase === "defect" ||
+		session.phase === "waiting" ||
 		isRddConsent({ openTool: session.openTool }) ||
 		options.openPrompt === true
 	const state: ProgressState = {
@@ -360,10 +361,12 @@ function asksInterrupt(record: Pick<ProgressState, "phase" | "waiting">): boolea
 }
 
 /**
- * What the orchestrator has to act on: `bloqueada` when the session waits for a decision it cannot take, `detenida`
- * when it stopped working (its turn closed or it is stuck inside a call) and `avanzando` while it still works.
+ * What the orchestrator has to act on: `bloqueada` when the session waits for a decision it cannot take,
+ * `esperando input` when it ended its turn waiting for human input, `detenida` when it stopped working (its turn
+ * closed or it is stuck inside a call) and `avanzando` while it still works.
  */
-export function progressEvent(phase: SessionPhase): "bloqueada" | "detenida" | "avanzando" {
+export function progressEvent(phase: SessionPhase): "bloqueada" | "detenida" | "avanzando" | "esperando input" {
+	if (phase === "waiting") return "esperando input"
 	if (phase === "pending" || phase === "defect") return "bloqueada"
 	return phase === "advancing" ? "avanzando" : "detenida"
 }
@@ -375,6 +378,7 @@ function phaseLabel(phase: SessionPhase): string {
 
 const PHASE_LABELS: Record<Exclude<SessionPhase, "stalled">, string> = {
 	advancing: "avanzando",
+	waiting: "esperando input",
 	idle: "en idle",
 	pending: "pendiente",
 	defect: "defecto",
@@ -456,7 +460,14 @@ function readRecord(file: string): ProgressRecord | undefined {
 }
 
 function isPhase(value: unknown): value is SessionPhase {
-	return value === "advancing" || value === "idle" || value === "stalled" || value === "pending" || value === "defect"
+	return (
+		value === "advancing" ||
+		value === "idle" ||
+		value === "stalled" ||
+		value === "pending" ||
+		value === "defect" ||
+		value === "waiting"
+	)
 }
 
 function text(value: unknown): string | undefined {

@@ -98,8 +98,8 @@ const NOTICE_ALTERNATIVES_MAX = 8
 /** S1/S6: what a pending notice is about: a stuck session (absent), an open question, or an unsent turn reply. */
 export type NoticeKind = "question" | "reply" | "heartbeat"
 
-/** The observed phase of a notice: stuck phases plus the two question phases. */
-export type NoticePhase = "idle" | "stalled" | "pending" | "defect" | "advancing"
+/** The observed phase of a notice: stuck and question phases, waiting for input and advancing heartbeats. */
+export type NoticePhase = "idle" | "stalled" | "pending" | "defect" | "advancing" | "waiting"
 
 /** One pending notice: the stuck session and what the orchestrator has to do about it. */
 export interface IdleNoticeRecord {
@@ -309,7 +309,9 @@ export function noticeRecordOf(
 						? "defect"
 						: session.phase === "advancing"
 							? "advancing"
-							: "idle",
+							: session.phase === "waiting"
+								? "waiting"
+								: "idle",
 		orchestratorSessionId,
 		firstSeenAtMs,
 		updatedAtMs: nowMs,
@@ -424,13 +426,15 @@ export async function syncNoticeRecords(
 		const session = sessionById.get(record.sessionId)
 		const stuck = session !== undefined && (session.phase === "idle" || session.phase === "stalled")
 		const blocked = session !== undefined && (session.phase === "pending" || session.phase === "defect")
+		const waitingInput = session !== undefined && session.phase === "waiting"
 		// A final heartbeat (S8) stays pending until the orchestrator records a decision or the retry cap dead-letters it.
 		if (record.kind === "heartbeat" && record.finished === true) {
 			keepPending.add(record.sessionId)
 			continue
 		}
-		// A question notice only survives while the question is still open; a stuck/reply notice while the session is stuck.
-		const needsNotice = record.kind === "question" ? blocked : stuck
+		// A question notice only survives while the question is still open; a reply/waiting notice while the session
+		// is stuck or still waiting for input; a stuck notice while the session is stuck.
+		const needsNotice = record.kind === "question" ? blocked : record.kind === "reply" ? stuck || waitingInput : stuck
 		// A notice whose session is no longer the live session of its worktree is pruned even when its session/progress
 		// file still exists or its old lease is still unexpired: the live session (newest for that worktree) supersedes it.
 		const successor = liveSuccessorInWorktree(record, session, sessions, live)
@@ -1204,9 +1208,11 @@ function formatOneNoticeReminder(notice: IdleNoticeRecord, command: string): str
 			? "pegada dentro de una llamada"
 			: notice.phase === "pending" || notice.phase === "defect"
 				? "en espera de decisión"
-				: notice.phase === "advancing"
-					? "avanzando"
-					: "en idle"
+				: notice.phase === "waiting"
+					? "esperando input"
+					: notice.phase === "advancing"
+						? "avanzando"
+						: "en idle"
 	const worktree = notice.worktree === undefined ? "" : ` · worktree ${notice.worktree}`
 	const lastStep = boundedLine(notice.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
 	const issue = notice.issue === undefined ? "no disponible" : `#${notice.issue}`
@@ -1249,7 +1255,9 @@ function formatOneNoticeReminder(notice: IdleNoticeRecord, command: string): str
 		lines.push(
 			notice.finished === true
 				? `estado final: ${phase} · la tarea delegada terminó · acción obligatoria: revisar la sesión ${notice.persona} o relanzarla con gs-tab ${notice.persona} desde ${notice.tab}; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
-				: `continuidad de ${notice.persona}: sigue trabajando en la tarea (heartbeat cada intervalo); registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" }) cuando corresponda`,
+				: notice.phase === "waiting"
+					? `continuidad de ${notice.persona}: esperando input (heartbeat cada intervalo); registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" }) cuando corresponda`
+					: `continuidad de ${notice.persona}: sigue trabajando en la tarea (heartbeat cada intervalo); registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" }) cuando corresponda`,
 		)
 		return sessionMessage(notice.persona, notice.sessionId, lines.join("\n"))
 	}
@@ -1395,7 +1403,14 @@ function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord 
 		return undefined
 	}
 	const phase = record.phase
-	if (phase !== "idle" && phase !== "stalled" && phase !== "pending" && phase !== "defect" && phase !== "advancing") {
+	if (
+		phase !== "idle" &&
+		phase !== "stalled" &&
+		phase !== "pending" &&
+		phase !== "defect" &&
+		phase !== "advancing" &&
+		phase !== "waiting"
+	) {
 		return undefined
 	}
 	const minutes = record.minutes
