@@ -500,3 +500,136 @@ test("a full watch cycle leaves the task store byte for byte and timestamp for t
 		cleanup(store)
 	}
 })
+
+function makePresence() {
+	const root = mkdtempSync(join(tmpdir(), "gs-monitor-presence-"))
+	return {
+		root,
+		write(options: { sessionHash: string; heartbeat: number; tasks?: { id: string; status?: string }[] }) {
+			const tasks = options.tasks ?? []
+			const base = `${options.sessionHash}.incarnation`
+			writeFileSync(
+				join(root, `${base}.header.json`),
+				JSON.stringify({
+					schema: 1,
+					sessionHash: options.sessionHash,
+					incarnation: "incarnation",
+					label: "Orquestador",
+					heartbeat: options.heartbeat,
+					generation: 1,
+					counts: {
+						running: tasks.filter((task) => (task.status ?? "running") === "running").length,
+						queued: 0,
+						waiting: 0,
+						finished: 0,
+					},
+					digest: "digest",
+					unavailable: null,
+				}),
+			)
+			writeFileSync(
+				join(root, `${base}.activity.json`),
+				JSON.stringify({
+					schema: 1,
+					sessionHash: options.sessionHash,
+					incarnation: "incarnation",
+					generation: 1,
+					activity: {
+						tasks: tasks.map((task) => ({
+							summary: {
+								id: task.id,
+								agent: "gentle-ai-worker",
+								label: `label of ${task.id}`,
+								status: task.status ?? "running",
+								model: "m",
+								createdAt: NOW,
+								startedAt: NOW,
+								endedAt: null,
+								lastActivityAt: NOW,
+							},
+							thread: { version: 0, dropped: 0, items: [] },
+						})),
+					},
+				}),
+			)
+		},
+	}
+}
+
+test("ghost running tasks absent from live presence are not announced, only live tracked tasks", async () => {
+	const store = makeStore()
+	const presence = makePresence()
+	try {
+		store.write({ id: "mxmppk81-e-ptzh", label: "ghost old task", ageMs: 30 * MIN, status: "running" })
+		store.write({ id: "mxxtllcc-1-gw0q", label: "live worker", ageMs: 8 * MIN, status: "running" })
+		presence.write({ sessionHash: "abc", heartbeat: NOW - 1000, tasks: [{ id: "mxxtllcc-1-gw0q" }] })
+
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		subagentWatch(pi.api as never, {
+			env: { [SUBAGENT_TASKS_DIR_ENV]: store.root, GS_MONITOR_PRESENCE_DIR: presence.root },
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		await pi.run(KEY, "on", makeContext(ui))
+
+		assert.equal(pi.sent.length, 1)
+		const content = String(pi.sent[0]?.message.content ?? "")
+		assert.match(content, /1 subagente sin avance de 1 en ejecución/)
+		assert.match(content, /mxxtllcc-1-gw0q/)
+		assert.equal(content.includes("mxmppk81-e-ptzh"), false, "a ghost task must never be announced")
+	} finally {
+		cleanup(store)
+		rmSync(presence.root, { recursive: true, force: true })
+	}
+})
+
+test("a stale presence heartbeat does not keep a dead task alive", async () => {
+	const store = makeStore()
+	const presence = makePresence()
+	try {
+		store.write({ id: "mxv5938l-1-nhnd", label: "ghost from dead parent", ageMs: 30 * MIN, status: "running" })
+		presence.write({ sessionHash: "old", heartbeat: NOW - 30 * MIN, tasks: [{ id: "mxv5938l-1-nhnd" }] })
+
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		subagentWatch(pi.api as never, {
+			env: { [SUBAGENT_TASKS_DIR_ENV]: store.root, GS_MONITOR_PRESENCE_DIR: presence.root },
+			timers: timers.timers,
+			now: () => NOW,
+		})
+		await pi.run(KEY, "on", makeContext(ui))
+
+		assert.equal(pi.sent.length, 1)
+		assert.match(String(pi.sent[0]?.message.content ?? ""), /sin subagentes en ejecución/)
+	} finally {
+		cleanup(store)
+		rmSync(presence.root, { recursive: true, force: true })
+	}
+})
+
+test("an unchanged report is not announced again when only the minutes advance", async () => {
+	const store = makeStore()
+	try {
+		store.write({ id: "mxidle", label: "idle worker", ageMs: 6 * MIN, status: "running" })
+		let nowMs = NOW
+		const ui = makeUI()
+		const timers = makeTimers()
+		const pi = makePi()
+		subagentWatch(pi.api as never, {
+			env: { [SUBAGENT_TASKS_DIR_ENV]: store.root },
+			timers: timers.timers,
+			now: () => nowMs,
+		})
+		await pi.run(KEY, "on", makeContext(ui))
+		assert.equal(pi.sent.length, 1)
+
+		nowMs += MIN
+		await timers.tick()
+		assert.equal(pi.sent.length, 1, "a report whose only change is the minutes must not repeat")
+	} finally {
+		cleanup(store)
+	}
+})

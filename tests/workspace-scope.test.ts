@@ -511,3 +511,226 @@ test("a corrupt workspace registry degrades to a no disponible line and never br
 	}
 })
 
+
+test("distinct workspace ids keep distinct store roots even when sanitization collides", () => {
+	const ids = ["ws/alfa", "ws_alfa", "a b", "a_b", "sin-id", ".", "..", "ws/alfa beta", "ws:alfa beta"]
+	const names = ids.map(workspaceDirectoryName)
+	assert.equal(new Set(names).size, ids.length, "every distinct workspace id gets its own directory name")
+	for (const name of names) {
+		assert.match(name, /^[A-Za-z0-9._-]+$/)
+		assert.notEqual(name, ".")
+		assert.notEqual(name, "..")
+		assert.equal(name.includes("/"), false)
+	}
+	assert.equal(workspaceDirectoryName("ws/alfa"), workspaceDirectoryName("ws/alfa"), "the name is stable")
+	const root = "/tmp/gs-monitor-sessions"
+	const roots = ids.map((id) => resolveProgressRoot({ env: { HERDR_WORKSPACE_ID: id }, sessionsRoot: root }))
+	assert.equal(new Set(roots).size, ids.length, "every distinct workspace id gets its own store root")
+})
+
+test("distinct session ids keep distinct workspace registry records even when sanitization collides", () => {
+	const store = makeStore()
+	try {
+		const workspace = "ws-colisiones"
+		const sessionIds = ["sesion/a", "sesion_a", "a b", "a_b", "sin-id", ".", ".."]
+		const files = sessionIds.map(workspaceSessionFileName)
+		assert.equal(new Set(files).size, sessionIds.length, "every distinct session id gets its own record file")
+		for (const file of files) {
+			assert.equal(file.endsWith(".json"), true)
+			assert.equal(file.includes("/"), false)
+			assert.notEqual(file, ".")
+			assert.notEqual(file, "..")
+		}
+		const registryRoot = join(store.sessions, ".gs-monitor", "workspaces", workspaceDirectoryName(workspace), "sessions")
+		for (const id of sessionIds) {
+			assert.ok(
+				registerWorkspaceSession({
+					env: { HERDR_WORKSPACE_ID: workspace },
+					sessionsRoot: store.sessions,
+					ctx: {
+						sessionManager: {
+							getSessionId: () => id,
+							getCwd: () => "/home/dona/Proyectos/alfa",
+						},
+					},
+				}),
+			)
+		}
+		const scope = workspaceSessionScope({ env: { HERDR_WORKSPACE_ID: workspace }, sessionsRoot: store.sessions })
+		assert.deepEqual(scope.failures, [])
+		assert.deepEqual([...scope.sessionIds].sort(), [...sessionIds].sort(), "no record overwrote another")
+		assert.equal(files.length, sessionIds.length)
+		const written = new Set(sessionIds.map((id) => readFileSync(join(registryRoot, workspaceSessionFileName(id)), "utf8")))
+		assert.equal(written.size, sessionIds.length)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("a missing workspace registry degrades loudly and never drops the current session from the report", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: ORCH_A, cwd: "/home/dona/Proyectos/alfa", persona: "orquestador" })
+		const env = { GS_MONITOR_SESSIONS_DIR: store.sessions, GS_MONITOR_SUBAGENT_TASKS_DIR: store.tasks, HERDR_WORKSPACE_ID: "ws-sin-registro" }
+
+		const uiState = makeUI()
+		const piState = makePi()
+		sessionState(piState.api as never, { env, timers: makeTimers().timers, now: () => NOW })
+		await piState.run("session-state", "on", makeContext(uiState, { sessionId: ORCH_A }))
+		const stateContent = String(piState.sent.at(-1)?.message.content ?? "")
+		assert.match(stateContent, /session-state · no disponible: .*ws-sin-registro.*sessions/)
+		assert.match(stateContent, /persona orquestador/, "the current session is never dropped from its own report")
+
+		const uiMonitor = makeUI()
+		const piMonitor = makePi()
+		sessionMonitor(piMonitor.api as never, {
+			env,
+			exec: failingExec(),
+			timers: makeTimers().timers,
+			now: () => NOW,
+			sleep: async () => {},
+		})
+		await piMonitor.run("session-monitor", "on", makeContext(uiMonitor, { sessionId: ORCH_A }))
+		assert.match(uiMonitor.lastStatus("session-monitor") ?? "", /^session-monitor · no disponible: .*ws-sin-registro.*sessions/)
+
+		const uiWatch = makeUI()
+		const piWatch = makePi()
+		subagentWatch(piWatch.api as never, { env, timers: makeTimers().timers, now: () => NOW })
+		await piWatch.run("subagent-watch", "on", makeContext(uiWatch, { sessionId: ORCH_A }))
+		const watchContent = String(piWatch.sent.at(-1)?.message.content ?? "")
+		assert.match(watchContent, /subagent-watch · no disponible: .*ws-sin-registro.*sessions/)
+
+		const prs = [
+			{
+				number: 14,
+				title: "Red",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				labels: [{ name: "session:yoly" }],
+				reviewDecision: "REVIEW_REQUIRED",
+			},
+		]
+		const uiPr = makeUI()
+		const piPr = makePi()
+		prMonitor(piPr.api as never, {
+			env,
+			exec: ghExec(() => prs),
+			timers: makeTimers().timers,
+			now: () => NOW,
+		})
+		await piPr.run("pr-monitor", "on", makeContext(uiPr, { sessionId: ORCH_A }))
+		const prContent = String(piPr.sent.at(-1)?.message.content ?? "")
+		assert.match(prContent, /pr-monitor · no disponible: .*ws-sin-registro.*sessions/)
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("a corrupt record for the current session degrades loudly without hiding its own session", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: ORCH_A, cwd: "/home/dona/Proyectos/alfa", persona: "orquestador" })
+		const registryDir = join(store.sessions, ".gs-monitor", "workspaces", "ws-alfa", "sessions")
+		mkdirSync(registryDir, { recursive: true })
+		writeFileSync(join(registryDir, workspaceSessionFileName(ORCH_A)), '{"sessionId": ')
+		const env = { GS_MONITOR_SESSIONS_DIR: store.sessions, HERDR_WORKSPACE_ID: "ws-alfa" }
+
+		const uiState = makeUI()
+		const piState = makePi()
+		sessionState(piState.api as never, { env, timers: makeTimers().timers, now: () => NOW })
+		await piState.run("session-state", "on", makeContext(uiState, { sessionId: ORCH_A }))
+		const stateContent = String(piState.sent.at(-1)?.message.content ?? "")
+		assert.match(stateContent, /session-state · no disponible: .*sessions\/.*\.json/)
+		assert.match(stateContent, /persona orquestador/, "its own session stays visible despite the corrupt record")
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("pr-monitor resolves its orchestrator session inside its own workspace", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: ORCH_A, cwd: "/home/dona/Proyectos/alfa", persona: "orquestador" })
+		store.writeSession({ sessionId: CHILD_A, cwd: "/home/dona/Proyectos/alfa-wt-a", persona: "ada" })
+		store.writeSession({ sessionId: ORCH_B, cwd: "/home/dona/Proyectos/beta", persona: "orquestador" })
+		store.writeRegistry("ws-alfa", ORCH_A, "/home/dona/Proyectos/alfa")
+		store.writeRegistry("ws-alfa", CHILD_A, "/home/dona/Proyectos/alfa-wt-a")
+		store.writeRegistry("ws-beta", ORCH_B, "/home/dona/Proyectos/beta")
+		const prs = [
+			{
+				number: 14,
+				title: "Red",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+				labels: [{ name: "session:yoly" }],
+				reviewDecision: "REVIEW_REQUIRED",
+			},
+		]
+		const ui = makeUI()
+		const pi = makePi()
+		prMonitor(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, HERDR_WORKSPACE_ID: "ws-alfa" },
+			exec: ghExec(() => prs),
+			timers: makeTimers().timers,
+			now: () => NOW,
+		})
+		await pi.run("pr-monitor", "on", makeContext(ui, { sessionId: CHILD_A, cwd: "/home/dona/Proyectos/alfa-wt-a" }))
+
+		const noticeFile = join(
+			store.sessions,
+			".gs-monitor",
+			"workspaces",
+			workspaceDirectoryName("ws-alfa"),
+			"prs",
+			"pr-14.jsonl",
+		)
+		const record = latestJsonLine(noticeFile)
+		assert.ok(record, "expected the workspace-scoped PR notice record")
+		assert.equal(record?.orchestratorSessionId, ORCH_A, "the orchestrator of the workspace is chosen, not the other workspace's")
+		assert.equal(record?.status, "pending")
+	} finally {
+		cleanup(store)
+	}
+})
+
+test("pr-monitor degrades to no disponible on a corrupt workspace registry and keeps readable orchestrators", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: ORCH_A, cwd: "/home/dona/Proyectos/alfa", persona: "orquestador" })
+		store.writeSession({ sessionId: CHILD_A, cwd: "/home/dona/Proyectos/alfa-wt-a", persona: "ada" })
+		store.writeRegistry("ws-alfa", ORCH_A, "/home/dona/Proyectos/alfa")
+		const registryDir = join(store.sessions, ".gs-monitor", "workspaces", "ws-alfa", "sessions")
+		writeFileSync(join(registryDir, "broken.json"), '{"sessionId": ')
+		const prs = [
+			{
+				number: 15,
+				title: "Needs review",
+				statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+				labels: [{ name: "session:chongo" }],
+				reviewDecision: "REVIEW_REQUIRED",
+			},
+		]
+		const ui = makeUI()
+		const pi = makePi()
+		prMonitor(pi.api as never, {
+			env: { GS_MONITOR_SESSIONS_DIR: store.sessions, HERDR_WORKSPACE_ID: "ws-alfa" },
+			exec: ghExec(() => prs),
+			timers: makeTimers().timers,
+			now: () => NOW,
+		})
+		await pi.run("pr-monitor", "on", makeContext(ui, { sessionId: CHILD_A, cwd: "/home/dona/Proyectos/alfa-wt-a" }))
+		const report = String(pi.sent.at(-1)?.message.content ?? "")
+		assert.match(report, /pr-monitor · no disponible: .*broken\.json/)
+		const noticeFile = join(
+			store.sessions,
+			".gs-monitor",
+			"workspaces",
+			workspaceDirectoryName("ws-alfa"),
+			"prs",
+			"pr-15.jsonl",
+		)
+		const record = latestJsonLine(noticeFile)
+		assert.ok(record, "the readable orchestrator record is still used")
+		assert.equal(record?.orchestratorSessionId, ORCH_A)
+	} finally {
+		cleanup(store)
+	}
+})
