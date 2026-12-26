@@ -300,14 +300,15 @@ test("herdr socket reader parses snapshot agents and panes with every field per 
 	try {
 		const socket = join(dir, "herdr.sock")
 		writeFileSync(socket, "")
+		const binary = makeExecutable(dir)
 		const calls: ExecCall[] = []
 		const result = await readHerdrSessions({
-			env: { HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "w3", HERDR_BIN_PATH: "/opt/herdr" },
+			env: { HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "w3", HERDR_BIN_PATH: binary },
 			exec: execOf(calls, payload),
 			cwd: "/home/dona/Proyectos/alfa",
 		})
 		assert.equal(result.status, "ok")
-		assert.deepEqual(calls, [{ command: "/opt/herdr", args: ["api", "snapshot"], timeoutMs: 5000 }])
+		assert.deepEqual(calls, [{ command: binary, args: ["api", "snapshot"], timeoutMs: 5000 }])
 		assert.deepEqual(
 			result.status === "ok" ? result.panes.map((entry) => entry.pane_id) : [],
 			["w3:p1", "w3:p2"],
@@ -341,8 +342,13 @@ test("herdr socket reader is outside herdr without the socket env and unavailabl
 	try {
 		const socket = join(dir, "herdr.sock")
 		writeFileSync(socket, "")
+		const binary = makeExecutable(dir)
 		const failing: Exec = async () => ({ status: 1, stdout: "", stderr: "connection refused\nsecond line" })
-		const failed = await readHerdrSessions({ env: { HERDR_SOCKET_PATH: socket }, exec: failing, cwd: "/tmp" })
+		const failed = await readHerdrSessions({
+			env: { HERDR_SOCKET_PATH: socket, HERDR_BIN_PATH: binary },
+			exec: failing,
+			cwd: "/tmp",
+		})
 		assert.equal(failed.status, "unavailable")
 		assert.match(failed.status === "unavailable" ? failed.cause : "", /connection refused/)
 	} finally {
@@ -366,6 +372,7 @@ test("session-state lists live sessions from the herdr socket and keeps the stor
 		try {
 			const socket = join(dir, "herdr.sock")
 			writeFileSync(socket, "")
+			const binary = makeExecutable(dir)
 			const calls: ExecCall[] = []
 			const payload = snapshotOf([
 				pane({ pane_id: "w3:p1", workspace_id: "w3", cwd: "/home/dona/Proyectos/alfa", foreground_cwd: "/home/dona/Proyectos/alfa", terminal_title: "π - Dona - alfa" }),
@@ -375,7 +382,7 @@ test("session-state lists live sessions from the herdr socket and keeps the stor
 			const timers = makeTimers()
 			const pi = makePi()
 			sessionState(pi.api as never, {
-				env: { GS_MONITOR_SESSIONS_DIR: store.root, HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "w3" },
+				env: { GS_MONITOR_SESSIONS_DIR: store.root, HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "w3", HERDR_BIN_PATH: binary },
 				exec: execOf(calls, payload),
 				timers: timers.timers,
 				now: () => NOW,
@@ -447,6 +454,7 @@ test("session-monitor reads the herdr socket and still uses the store for the la
 		try {
 			const socket = join(dir, "herdr.sock")
 			writeFileSync(socket, "")
+			const binary = makeExecutable(dir)
 			const calls: ExecCall[] = []
 			const payload = snapshotOf([
 				pane({ pane_id: "w3:p1", workspace_id: "w3", agent_status: "working", cwd: "/home/dona/Proyectos/alfa", foreground_cwd: "/home/dona/Proyectos/alfa", terminal_title: "π - Orquestador - alfa" }),
@@ -457,7 +465,7 @@ test("session-monitor reads the herdr socket and still uses the store for the la
 			const timers = makeTimers()
 			const pi = makePi()
 			sessionMonitor(pi.api as never, {
-				env: { GS_MONITOR_SESSIONS_DIR: store.root, HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "w3" },
+				env: { GS_MONITOR_SESSIONS_DIR: store.root, HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "w3", HERDR_BIN_PATH: binary },
 				exec: execOf(calls, payload),
 				timers: timers.timers,
 				now: () => NOW,
@@ -768,6 +776,76 @@ test("a persona-less pane joins a lone store candidate at its cwd and stays unma
 	}
 })
 
+test("herdr socket reader validates HERDR_BIN_PATH and the herdr binary on PATH before executing", async () => {
+	const { readHerdrSessions } = await import("../extensions/lib/herdr-socket.ts")
+	const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-bin-"))
+	try {
+		const socket = join(dir, "herdr.sock")
+		writeFileSync(socket, "")
+		const payload = snapshotOf([pane()])
+		const missingBin = join(dir, "no-existe-herdr")
+		const missingCalls: ExecCall[] = []
+		const missing = await readHerdrSessions({
+			env: { HERDR_SOCKET_PATH: socket, HERDR_BIN_PATH: missingBin },
+			exec: execOf(missingCalls, payload),
+			cwd: "/tmp",
+		})
+		assert.equal(missing.status, "unavailable")
+		assert.match(missing.status === "unavailable" ? missing.cause : "", new RegExp(missingBin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+		assert.equal(missingCalls.length, 0, "an unresolvable HERDR_BIN_PATH never calls exec")
+
+		const emptyPathCalls: ExecCall[] = []
+		const emptyPath = await readHerdrSessions({
+			env: { HERDR_SOCKET_PATH: socket, PATH: "" },
+			exec: execOf(emptyPathCalls, payload),
+			cwd: "/tmp",
+		})
+		assert.equal(emptyPath.status, "unavailable")
+		const cause = emptyPath.status === "unavailable" ? emptyPath.cause : ""
+		assert.match(cause, /herdr/)
+		assert.match(cause, /PATH/)
+		assert.equal(emptyPathCalls.length, 0, "no herdr binary on PATH means exec is never called")
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test("herdr socket reader resolves a bare HERDR_BIN_PATH and an unset binary through PATH", async () => {
+	const { readHerdrSessions } = await import("../extensions/lib/herdr-socket.ts")
+	const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-path-"))
+	try {
+		const socket = join(dir, "herdr.sock")
+		writeFileSync(socket, "")
+		const binary = makeExecutable(dir)
+		const payload = snapshotOf([pane()])
+
+		for (const herdrBinPath of ["herdr", undefined]) {
+			const calls: ExecCall[] = []
+			const env: Record<string, string> = { HERDR_SOCKET_PATH: socket, PATH: dir }
+			if (herdrBinPath !== undefined) env.HERDR_BIN_PATH = herdrBinPath
+			const result = await readHerdrSessions({ env, exec: execOf(calls, payload), cwd: "/tmp" })
+			const label = herdrBinPath ?? "unset"
+			assert.equal(result.status, "ok", `HERDR_BIN_PATH=${label} uses herdr from PATH`)
+			assert.equal(calls.length, 1)
+			assert.equal(calls[0]?.command, binary, `HERDR_BIN_PATH=${label} execs the resolved absolute path`)
+		}
+
+		const bareCalls: ExecCall[] = []
+		const bareMissing = await readHerdrSessions({
+			env: { HERDR_SOCKET_PATH: socket, HERDR_BIN_PATH: "herdr", PATH: "" },
+			exec: execOf(bareCalls, payload),
+			cwd: "/tmp",
+		})
+		assert.equal(bareMissing.status, "unavailable")
+		const cause = bareMissing.status === "unavailable" ? bareMissing.cause : ""
+		assert.match(cause, /herdr/)
+		assert.match(cause, /PATH/)
+		assert.equal(bareCalls.length, 0, "a bare HERDR_BIN_PATH with empty PATH never calls exec")
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
 test("herdr activity tracker holds the store fallback and jumps to refresh time only when revision or state_change_seq changes", async () => {
 	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
 	const tracker = createHerdrActivityTracker()
@@ -781,6 +859,119 @@ test("herdr activity tracker holds the store fallback and jumps to refresh time 
 		9_000,
 		"a changed state_change_seq jumps to nowMs",
 	)
+})
+
+test("a blocked herdr pane without a store session derives waiting and reports esperando input", async () => {
+	const { sessionStatesFromHerdr, formatSessionStateLines } = await import("../extensions/lib/session-state.ts")
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const state = sessionStatesFromHerdr({
+		panes: [
+			pane({
+				pane_id: "w3:p1",
+				workspace_id: "w3",
+				agent_status: "blocked",
+				cwd: "/home/dona/Proyectos/alfa",
+				foreground_cwd: "/home/dona/Proyectos/alfa",
+				terminal_title: "π - Dona - alfa",
+			}),
+		],
+		storeSessions: [],
+		activity: createHerdrActivityTracker(),
+		nowMs: NOW,
+		thresholdMs: 5 * MIN,
+	})[0]
+	assert.equal(state?.sessionId, "herdr:w3:p1")
+	assert.equal(state?.phase, "waiting", "agent_status blocked is herdr's waiting-for-input state")
+	const lines = formatSessionStateLines({ sessions: state === undefined ? [] : [state], failures: [] })
+	const line = lines.find((entry) => entry.startsWith("persona ")) ?? ""
+	assert.match(line, /esperando input/)
+})
+
+test("a blocked pane joined to a store session keeps the pending question text and alternatives from the store", async () => {
+	const { scanSessionStates, sessionStatesFromHerdr } = await import("../extensions/lib/session-state.ts")
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const store = makeStore()
+	const sessionId = "01a27171-0000-7000-8000-000000000051"
+	try {
+		store.write({
+			slug: ALFA,
+			sessionId,
+			cwd: "/home/dona/Proyectos/alfa",
+			persona: "dona",
+			entries: [pendingChoice("call-blocked")],
+		})
+		const storeSessions = scanSessionStates(store.root, { nowMs: NOW, thresholdMs: 5 * MIN }).sessions
+		const state = sessionStatesFromHerdr({
+			panes: [
+				pane({
+					pane_id: "w3:p1",
+					workspace_id: "w3",
+					agent_status: "blocked",
+					cwd: "/home/dona/Proyectos/alfa",
+					foreground_cwd: "/home/dona/Proyectos/alfa",
+					terminal_title: "π - Dona - alfa",
+				}),
+			],
+			storeSessions,
+			activity: createHerdrActivityTracker(),
+			nowMs: NOW,
+			thresholdMs: 5 * MIN,
+		})[0]
+		assert.equal(state?.sessionId, sessionId)
+		assert.equal(state?.phase, "pending", "a matched store pending question keeps priority over agent_status blocked")
+		assert.equal(state?.question?.items[0]?.text, "¿Aplico el cambio?")
+		assert.deepEqual(
+			state?.question?.items[0]?.options.map((option) => option.label),
+			["Aplicar", "Cancelar"],
+			"the alternatives come from the store question, not from the socket field",
+		)
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
+})
+
+test("blocked agent_status wins over a matched store session that would read advancing or idle", async () => {
+	const { scanSessionStates, sessionStatesFromHerdr } = await import("../extensions/lib/session-state.ts")
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const store = makeStore()
+	const freshId = "01a27171-0000-7000-8000-000000000061"
+	const idleId = "01a27171-0000-7000-8000-000000000062"
+	try {
+		store.write({ slug: ALFA, sessionId: freshId, cwd: "/home/dona/Proyectos/alfa", persona: "dona", ageMs: MIN })
+		store.write({ slug: BETA, sessionId: idleId, cwd: "/home/dona/Proyectos/beta", persona: "polar", ageMs: 10 * MIN })
+		const storeSessions = scanSessionStates(store.root, { nowMs: NOW, thresholdMs: 5 * MIN }).sessions
+		assert.equal(storeSessions.find((session) => session.sessionId === freshId)?.phase, "advancing")
+		assert.equal(storeSessions.find((session) => session.sessionId === idleId)?.phase, "idle")
+		const states = sessionStatesFromHerdr({
+			panes: [
+				pane({
+					pane_id: "w3:p1",
+					workspace_id: "w3",
+					agent_status: "blocked",
+					cwd: "/home/dona/Proyectos/alfa",
+					foreground_cwd: "/home/dona/Proyectos/alfa",
+					terminal_title: "π - Dona - alfa",
+				}),
+				pane({
+					pane_id: "w3:p2",
+					tab_id: "w3:t2",
+					workspace_id: "w3",
+					agent_status: "blocked",
+					cwd: "/home/dona/Proyectos/beta",
+					foreground_cwd: "/home/dona/Proyectos/beta",
+					terminal_title: "π - Polar - beta",
+				}),
+			],
+			storeSessions,
+			activity: createHerdrActivityTracker(),
+			nowMs: NOW,
+			thresholdMs: 5 * MIN,
+		})
+		assert.equal(states.find((state) => state.sessionId === freshId)?.phase, "waiting", "blocked overrides the fresh store advancing heuristic")
+		assert.equal(states.find((state) => state.sessionId === idleId)?.phase, "waiting", "blocked overrides the quiescent store idle heuristic")
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
 })
 
 test("a matched store open tool with an unknown or absent socket status stalls past the threshold", async () => {

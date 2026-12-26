@@ -12,9 +12,9 @@
  * caller reports one `no disponible` line and never breaks the session.
  */
 
-import { statSync } from "node:fs"
+import { accessSync, constants, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import { readIntervalMs, type MonitorEnv } from "./env.ts"
 import type { Exec } from "./exec.ts"
 
@@ -62,6 +62,60 @@ export function herdrSocketPath(options: { env?: MonitorEnv; homeDir?: string } 
 export function herdrBinary(env?: MonitorEnv): string {
 	const raw = env?.[HERDR_BIN_ENV]?.trim()
 	return raw !== undefined && raw.length > 0 ? raw : "herdr"
+}
+
+/** The resolved, executable herdr binary, or the cause explaining why it cannot be run (S5). */
+export type HerdrBinaryResolution = { binary: string } | { cause: string }
+
+/**
+ * Resolves the herdr binary before executing it: a bare `HERDR_BIN_PATH` command name is searched in PATH, an
+ * explicit path must be an existing executable regular file, and unset searches `herdr` in PATH; an
+ * unresolvable binary is reported instead of executed (S5).
+ */
+export function resolveHerdrBinary(env?: MonitorEnv): HerdrBinaryResolution {
+	const raw = env?.[HERDR_BIN_ENV]?.trim()
+	const rawPath = env?.PATH ?? ""
+	if (raw !== undefined && raw.length > 0) {
+		if (raw.includes("/") || raw.includes("\\")) {
+			const candidate = resolve(raw)
+			const problem = executableProblem(candidate)
+			if (problem !== undefined) return { cause: `binario de herdr no ejecutable: ${candidate}: ${problem}` }
+			return { binary: candidate }
+		}
+		const found = findOnPath(raw, rawPath)
+		if (found !== undefined) return { binary: found }
+		return { cause: `binario ${raw} no encontrado en PATH (${shownPath(rawPath)})` }
+	}
+	const found = findOnPath("herdr", rawPath)
+	if (found !== undefined) return { binary: found }
+	return { cause: `binario herdr no encontrado en PATH (${shownPath(rawPath)})` }
+}
+
+function findOnPath(command: string, rawPath: string): string | undefined {
+	const entries = rawPath
+		.split(delimiter)
+		.map((entry) => entry.trim())
+		.filter((entry) => entry.length > 0)
+	for (const entry of entries) {
+		const candidate = resolve(join(entry, command))
+		if (executableProblem(candidate) === undefined) return candidate
+	}
+	return undefined
+}
+
+function shownPath(rawPath: string): string {
+	return rawPath.trim().length === 0 ? "vacío" : rawPath
+}
+
+function executableProblem(candidate: string): string | undefined {
+	try {
+		const stats = statSync(candidate)
+		if (!stats.isFile()) return "no es un archivo regular"
+		accessSync(candidate, constants.X_OK)
+		return undefined
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error)
+	}
 }
 
 /** The workspace scope already derived from `HERDR_WORKSPACE_ID`; undefined outside a workspace. */
@@ -127,10 +181,14 @@ export async function readHerdrSessions(options: {
 		const cause = error instanceof Error ? error.message : String(error)
 		return { status: "unavailable", cause: `${socketPath}: ${cause}`, socketPath }
 	}
+	const resolvedBinary = resolveHerdrBinary(options.env)
+	if ("cause" in resolvedBinary) {
+		return { status: "unavailable", cause: `${socketPath}: ${resolvedBinary.cause}`, socketPath }
+	}
 	const timeoutMs = options.timeoutMs ?? readIntervalMs(options.env, HERDR_SNAPSHOT_TIMEOUT_ENV, HERDR_SNAPSHOT_TIMEOUT_MS)
 	let result
 	try {
-		result = await options.exec(herdrBinary(options.env), ["api", "snapshot"], {
+		result = await options.exec(resolvedBinary.binary, ["api", "snapshot"], {
 			cwd: options.cwd ?? process.cwd(),
 			timeoutMs,
 		})

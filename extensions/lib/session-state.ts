@@ -553,11 +553,13 @@ function herdrPhase(
 	idleMs: number,
 	thresholdMs: number,
 ): SessionPhase {
-	// Waiting-for-input detection is not exposed by the socket and stays on the store path (issue #45).
+	// The store keeps priority for the pending question (text and alternatives) and its defect; otherwise herdr's
+	// `agent_status` reports whether it recognized an approval or question UI: `blocked` is its waiting-for-input state.
 	if (matched?.phase === "pending" || matched?.phase === "defect") return matched.phase
 	const status = pane.agent_status?.toLowerCase()
+	if (status === "blocked") return "waiting"
 	if (status === "working") return "advancing"
-	if (status === "idle" || status === "done" || status === "blocked") return "idle"
+	if (status === "idle" || status === "done") return "idle"
 	if (idleMs < thresholdMs) return "advancing"
 	return matched?.openTool === undefined ? "idle" : "stalled"
 }
