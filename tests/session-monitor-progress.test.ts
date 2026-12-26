@@ -22,6 +22,14 @@ function readNoticeLatest(file: string): Record<string, unknown> {
 	return JSON.parse(lines.at(-1) ?? "{}") as Record<string, unknown>
 }
 
+function readNoticeEntries(file: string): Record<string, unknown>[] {
+	return readFileSync(file, "utf8")
+		.trim()
+		.split("\n")
+		.filter((line) => line.trim().length > 0)
+		.map((line) => JSON.parse(line) as Record<string, unknown>)
+}
+
 const NOW = new Date(2026, 11, 12, 15, 0, 0).getTime()
 const KORU_CWD = "/home/dona/Proyectos/koru"
 const CHILD_CWD = "/home/dona/Proyectos/alfa"
@@ -1032,7 +1040,9 @@ test("a pending notice clears when the session advances or is relaunched and not
 		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		assert.equal(existsSync(noticePath), true, "a closed notice keeps its record")
-		const advanced = readNoticeLatest(noticePath) as {
+		const advanced = readNoticeEntries(noticePath)
+			.filter((entry) => entry.status === "auto-resolved")
+			.at(-1) as {
 			status?: string
 			reason?: string
 			evidence?: { state?: string; minutes?: number; lastStep?: string }
@@ -1043,8 +1053,13 @@ test("a pending notice clears when the session advances or is relaunched and not
 		assert.equal(typeof advanced.evidence?.minutes, "number")
 		assert.equal(advanced.evidence?.lastStep, "edit")
 		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
-		const afterAdvance = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0]
-		assert.equal(afterAdvance, undefined)
+		const afterAdvance = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		// S8: the advancing delegated session now reports a progress heartbeat instead of the idle obligation.
+		const afterAdvanceContent = String(afterAdvance?.message?.content ?? "")
+		assert.match(afterAdvanceContent, /heartbeat de progreso/)
+		assert.doesNotMatch(afterAdvanceContent, /herdr tab close <tab>/) 
 
 		// It becomes stuck again, then is replaced by a newer session in the same worktree.
 		utimesSync(file, new Date(NOW - 8 * 60_000), new Date(NOW - 8 * 60_000))
@@ -1072,10 +1087,18 @@ test("a pending notice clears when the session advances or is relaunched and not
 		assert.equal(relaunchedRecord.evidence?.state, "relaunched")
 		assert.equal(typeof relaunchedRecord.evidence?.minutes, "number")
 		assert.equal(relaunchedRecord.evidence?.lastStep, "edit")
-		assert.equal(existsSync(noticeLogPath(store, NEW_CHILD)), false)
 
-		const afterRelaunch = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0]
-		assert.equal(afterRelaunch, undefined)
+		// S8: the newer live session is advancing and delegated, so it has its own progress heartbeat, never an
+		// idle obligation nor a ghost record for the replaced session.
+		const relaunchedLatest = readNoticeLatest(noticeLogPath(store, NEW_CHILD)) as Record<string, unknown>
+		assert.equal(relaunchedLatest.status, "pending")
+		assert.equal(relaunchedLatest.kind, "heartbeat")
+		const afterRelaunch = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const afterRelaunchContent = String(afterRelaunch?.message?.content ?? "")
+		assert.match(afterRelaunchContent, /heartbeat de progreso/)
+		assert.match(afterRelaunchContent, new RegExp(NEW_CHILD))
 		assertNoActions(harness.calls)
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
@@ -2930,6 +2953,103 @@ test("a dead-letter escalation stays a single visible line even when record fiel
 	assert.match(prLine, /PR #7/)
 })
 
+// ---------------------------------------------------------------- S1: open-question pending notice
+
+test("a session blocked on an open question generates a pending notice re-injected on every turn until the answer (S1)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			ask: { question: "¿Cómo publico?", options: [{ label: "Push" }, { label: "PR" }] },
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const child = await activate(store, { sessionId: CHILD, file, extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "10" } })
+		await child.pi.emit(
+			"ui_prompt_start",
+			{ type: "ui_prompt_start", reason: "ui_prompt", kind: "custom", title: "¿Cómo publico?" },
+			child.ctx,
+		)
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "10" } })
+
+		// The one-shot announcement of S15 is preserved.
+		assert.equal(promptMessages(harness.pi).length, 1)
+
+		const record = readNoticeLatest(noticeLogPath(store, CHILD)) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.equal(record.kind, "question")
+		assert.equal(record.persona, "polar")
+		assert.match(String(record.question ?? ""), /¿Cómo publico\?/)
+		assert.match((Array.isArray(record.alternatives) ? record.alternatives.join(",") : ""), /Push/)
+		assert.equal(record.orchestratorSessionId, ORCHESTRATOR)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const first = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string; display?: boolean } }
+			| undefined
+		assert.equal(first?.message?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(first?.message?.display, false)
+		const content = String(first?.message?.content ?? "")
+		assert.match(content, /pregunta abierta/)
+		assert.match(content, /¿Cómo publico\?/)
+		assert.match(content, /alternativas: 1 Push · 2 PR/)
+		assert.match(content, new RegExp(CHILD))
+		assert.equal(content.split("resolveNotice").length - 1, 1, `expected resolveNotice once in: ${content}`)
+
+		// Every orchestrator turn re-injects the same pending notice until the question is answered.
+		const second = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.equal(second?.message?.content, content)
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const ended = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0] as
+			| { continue?: boolean; entries?: { customType?: string }[] }
+			| undefined
+		assert.equal(ended?.continue, true)
+		assert.equal(ended?.entries?.at(-1)?.customType, NOTICE_MESSAGE_TYPE)
+
+		// The question is answered: the prompt ends and the session advances again, so the notice closes.
+		await child.pi.emit("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt" }, child.ctx)
+		store.appendEntry(file, {
+			type: "message",
+			id: "e9",
+			parentId: "e3",
+			timestamp: new Date(NOW).toISOString(),
+			message: { role: "toolResult", toolCallId: "call_1", content: "ok" },
+		})
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
+		await harness.timers.tick()
+		const entries = readNoticeEntries(noticeLogPath(store, CHILD))
+		const closedQuestion = entries
+			.filter((entry) => entry.status === "auto-resolved")
+			.at(-1) as { status?: string; reason?: string; kind?: string }
+		assert.equal(closedQuestion.status, "auto-resolved")
+		assert.equal(closedQuestion.reason, "advanced")
+		assert.equal(closedQuestion.kind, "question")
+		// The answered session advances again as a delegated working session: heartbeat, never the question notice.
+		const afterAnswer = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const afterAnswerContent = String(afterAnswer?.message?.content ?? "")
+		assert.doesNotMatch(afterAnswerContent, /pregunta abierta/)
+		assert.doesNotMatch(afterAnswerContent, /¿Cómo publico\?/)
+		assert.match(afterAnswerContent, /heartbeat de progreso/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
 // ---------------------------------------------------------------- S6: unsent reply notice
 
 test("an idle session that ended its turn without orchestrator_send_message delivers its last assistant text as a pending notice (S6)", async () => {
@@ -3023,3 +3143,146 @@ test("a session that already used orchestrator_send_message in its turn does not
 	}
 })
 
+// ---------------------------------------------------------------- S8: delegated progress heartbeat
+
+test("a delegated session working reports a heartbeat notice every N minutes and re-injects it on every orchestrator turn (S8)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, persona: "polar", openTool: "edit", mtimeMs: NOW - 30_000 })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000" } })
+
+		const noticePath = noticeLogPath(store, CHILD)
+		const record = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.equal(record.kind, "heartbeat")
+		assert.equal(Number(record.heartbeatAtMs), Math.floor(NOW / 60_000) * 60_000)
+		assert.equal(record.finished, undefined)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const first = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string; display?: boolean } }
+			| undefined
+		assert.equal(first?.message?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(first?.message?.display, false)
+		const content = String(first?.message?.content ?? "")
+		assert.match(content, /heartbeat de progreso/)
+		assert.match(content, /polar/)
+		assert.match(content, /último paso edit/)
+		assert.match(content, /min sin avance/)
+
+		// A working heartbeat is informational: it never forces the orchestrator's turn to continue.
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+
+		// Inside the N-minute window the heartbeat bucket does not move.
+		harness.clock.now = NOW + 30_000
+		await harness.timers.tick()
+		const same = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(Number(same.heartbeatAtMs), Number(record.heartbeatAtMs))
+
+		// The next interval refreshes the heartbeat and the next orchestrator turn receives it again.
+		harness.clock.now = NOW + 60_000
+		await harness.timers.tick()
+		const refreshed = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(refreshed.kind, "heartbeat")
+		assert.equal(Number(refreshed.heartbeatAtMs), Math.floor((NOW + 60_000) / 60_000) * 60_000)
+		const second = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.match(String(second?.message?.content ?? ""), /heartbeat de progreso/)
+		assert.match(String(second?.message?.content ?? ""), /1 min sin avance/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a delegated task that finishes delivers a final blocking heartbeat until the orchestrator resolves it (S8)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, persona: "polar", openTool: "edit", mtimeMs: NOW - 10_000 })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file, status: "running" })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000", GS_MONITOR_NOTICE_MAX_RETRIES: "10" },
+		})
+		const noticePath = noticeLogPath(store, CHILD)
+		const working = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(working.kind, "heartbeat")
+		assert.equal(working.finished, undefined)
+
+		// The delegated task finishes while the session still shows recent activity: final heartbeat.
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file, status: "completed" })
+		await harness.timers.tick()
+		const finished = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(finished.kind, "heartbeat")
+		assert.equal(finished.finished, true)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /terminó/)
+		assert.match(content, new RegExp(CHILD))
+
+		// The final heartbeat is blocking until the orchestrator records its decision.
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const ended = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0] as { continue?: boolean } | undefined
+		assert.equal(ended?.continue, true)
+
+		const tool = resolveNoticeTool(harness)
+		await tool.execute(
+			"call_1",
+			{
+				sessionId: CHILD,
+				type: "action",
+				action: "orchestrator_send_message",
+				reason: "paso 5 · cerrar: el heartbeat final confirma que la tarea terminó",
+				nextStep: "revisar el resultado de la sesión",
+				evidence: `heartbeat final de ${CHILD} con finished: true`,
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		)
+		await harness.timers.tick()
+		assert.equal((await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0], undefined)
+		assert.equal((await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0], undefined)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a working session with no orchestrator gets no heartbeat notice (S8)", async () => {
+	const store = makeStore()
+	try {
+		store.writeSession({ sessionId: CHILD, persona: "polar", openTool: "edit", mtimeMs: NOW - 30_000 })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000" } })
+		assert.equal(existsSync(noticeLogPath(store, CHILD)), false)
+		assert.deepEqual(reports(harness.pi), [])
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})

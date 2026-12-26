@@ -90,6 +90,7 @@ import {
 	formatDeadLetterEscalation,
 	formatNoticeReminder,
 	heartbeatSessionLease,
+	isBlockingNotice,
 	isLeaseLive,
 	issueNumberOf,
 	NOTICE_GIT_CACHE_TTL_ENV,
@@ -175,6 +176,13 @@ import {
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
+
+/** S8: how often a delegated session refreshes and re-injects its progress heartbeat while it works. */
+export const HEARTBEAT_INTERVAL_ENV = "GS_MONITOR_HEARTBEAT_MS"
+export const HEARTBEAT_INTERVAL_MS = 2 * 60_000
+
+/** Subagent task statuses that mean the delegated work ended (final heartbeat). */
+const FINISHED_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "timed_out"])
 
 /** The persona whose session orchestrates the team: the reports of the other personas of its project go to it. */
 export const ORCHESTRATOR_PERSONA = "orquestador"
@@ -279,6 +287,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const intervalMs = readIntervalMs(env, INTERVAL_ENV, SESSION_STATE_INTERVAL_MS)
 	const thresholdMs = readIntervalMs(env, SESSION_STATE_STALL_ENV, SESSION_STATE_STALL_MS)
 	const subagentThresholdMs = readIntervalMs(env, SUBAGENT_STALL_ENV, SUBAGENT_STALL_MS)
+	const heartbeatMs = readIntervalMs(env, HEARTBEAT_INTERVAL_ENV, HEARTBEAT_INTERVAL_MS)
 	const noticeMaxRetries = readNoticeMaxRetries(env)
 	const registry = deps.registry ?? monitorRegistry
 	registerWorkspaceSessionStart(pi, env)
@@ -439,6 +448,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		touchObservedLeases(scan, own, nowMs, lines)
 		const routingLive = liveRoutingIds(scan.sessions, own, nowMs, noticeRoot)
 		const candidates: NoticeCandidate[] = []
+		const heartbeatBucket = Math.floor(nowMs / heartbeatMs) * heartbeatMs
 		// S1: an open blocking prompt makes its session blocked even when the session file kept no ask call open.
 		const openPrompts = new Map<string, PromptAnnouncement>()
 		try {
@@ -465,6 +475,15 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				}
 			}
 			if (orchestratorSessionId === undefined) continue
+			if (blocked) {
+				const candidate: NoticeCandidate = { session, orchestratorSessionId, kind: "question" }
+				const question = questionOf(session, promptAnnouncement)
+				if (question !== undefined) candidate.question = question
+				const alternatives = alternativesOf(session, promptAnnouncement)
+				if (alternatives.length > 0) candidate.alternatives = alternatives
+				candidates.push(candidate)
+				continue
+			}
 			if (stuck) {
 				// S6: an idle session that ended its turn without orchestrator_send_message carries its last reply.
 				if (session.phase === "idle" && session.lastTurnText !== undefined && session.turnUsedOrchestratorSend !== true) {
@@ -477,6 +496,17 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
 				continue
 			}
+			// S8: a session working on a delegated or orchestrated task reports a progress heartbeat every N minutes;
+			// when the delegated task finished, that heartbeat is final and becomes a blocking obligation.
+			const taskFinished = delegation?.task !== undefined && FINISHED_TASK_STATUSES.has(delegation.task.status)
+			const heartbeat: NoticeCandidate = {
+				session,
+				orchestratorSessionId,
+				kind: "heartbeat",
+				heartbeatAtMs: heartbeatBucket,
+			}
+			if (taskFinished) heartbeat.finished = true
+			candidates.push(heartbeat)
 		}
 		try {
 			const synced = await syncNoticeRecords(noticeRoot, candidates, scan.sessions, nowMs, (session) =>
@@ -516,16 +546,23 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		return lines
 	}
 
-	/** Records one delivery round and escalates any notice that exceeded its retry cap to the human (S19). */
+	/**
+	 * Records one delivery round and escalates any notice that exceeded its retry cap to the human (S19).
+	 * S8: a working progress heartbeat is informational: it is carried into the reminder without spending attempts
+	 * (and never dead-letters); a finished heartbeat is a blocking obligation like any other notice.
+	 */
 	function deliverPendingNotices(notices: IdleNoticeRecord[], ctx: SessionContext): IdleNoticeRecord[] {
-		const outcome = deliverNoticeRecords(noticeRoot, notices, now(), noticeMaxRetries)
+		const blocking = notices.filter((notice) => isBlockingNotice(notice))
+		const carried = notices.filter((notice) => !isBlockingNotice(notice))
+		if (blocking.length === 0) return carried
+		const outcome = deliverNoticeRecords(noticeRoot, blocking, now(), noticeMaxRetries)
 		for (const failure of outcome.failures) {
 			notify(ctx, degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`), "warning")
 		}
 		for (const record of outcome.deadLettered) {
 			notify(ctx, formatDeadLetterEscalation(record, COMMAND), "warning")
 		}
-		return outcome.delivered
+		return [...outcome.delivered, ...carried]
 	}
 
 	/** The pending notices addressed to this session, with the degradation lines of unreadable records. */
@@ -808,9 +845,10 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		}
 	})
 
-	// Turn-end guard (S2): while any pending notice is addressed to this orchestrator, Pi's `turn_end` boundary
-	// continues the run with exactly one hidden re-injection. It is unconditional: the guard never skips on outcome,
-	// tool results or its own failure; a failure is reported as a "no disponible" line and lets the turn close (S3).
+	// Turn-end guard (S2): while any blocking pending notice is addressed to this orchestrator, Pi's `turn_end`
+	// boundary continues the run with exactly one hidden re-injection. A working progress heartbeat (S8) is
+	// informational and never blocks the turn. The guard never skips on outcome, tool results or its own failure; a
+	// failure is reported as a "no disponible" line and lets the turn close (S3).
 	pi.on(
 		"turn_end",
 		async (
@@ -827,7 +865,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				const pendingRead = pendingNoticesFor(own)
 				for (const line of pendingRead.failures) notify(ctx, line, "warning")
 				const notices = deliverPendingNotices(pendingRead.notices, ctx)
-				if (notices.length === 0) return undefined
+				if (!notices.some((notice) => isBlockingNotice(notice))) return undefined
 				const entries = Array.isArray(event?.entries) ? [...event.entries] : []
 				entries.push({
 					type: "custom_message",
@@ -961,6 +999,36 @@ function subdivideRuleApplies(
 }
 
 /** A missing store is not a failure: a machine with no delegated session simply has no delegation record. */
+/** S1: the open question of a blocked session, from its recorded ask or the open prompt announcement. */
+function questionOf(session: SessionState, announcement: PromptAnnouncement | undefined): string | undefined {
+	if (session.question !== undefined) {
+		const text = session.question.items
+			.map((item) => item.text.trim())
+			.filter((item) => item.length > 0)
+			.join(" | ")
+		if (text.length > 0) return text
+	}
+	const defectQuestion = session.defectQuestion?.trim()
+	if (defectQuestion !== undefined && defectQuestion.length > 0) return defectQuestion
+	if (session.defect !== undefined && session.defect.trim().length > 0) return session.defect.trim()
+	const title = announcement?.title.trim()
+	return title !== undefined && title.length > 0 ? title : undefined
+}
+
+/** S1: the alternatives the open question offers, from the recorded ask or the prompt announcement. */
+function alternativesOf(session: SessionState, announcement: PromptAnnouncement | undefined): string[] {
+	if (session.question !== undefined) {
+		const labels = session.question.items
+			.flatMap((item) => item.options.map((option) => option.label.trim()))
+			.filter((label) => label.length > 0)
+		if (labels.length > 0) return labels
+	}
+	if (announcement !== undefined) {
+		return announcement.alternatives.map((alternative) => alternative.label.trim()).filter((label) => label.length > 0)
+	}
+	return []
+}
+
 function isMissing(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException | undefined)?.code
 	if (code === "ENOENT") return true
