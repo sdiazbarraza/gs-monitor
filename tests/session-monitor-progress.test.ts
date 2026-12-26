@@ -6,6 +6,7 @@ import { join } from "node:path"
 import sessionMonitor from "../extensions/session-monitor.ts"
 import { PROGRESS_MESSAGE_TYPE } from "../extensions/lib/session-progress.ts"
 import { PROMPT_MESSAGE_TYPE } from "../extensions/lib/prompt-watch.ts"
+import { presenceSessionHash, SESSION_SCAN_CACHE_TTL_MS } from "../extensions/lib/sessions.ts"
 import type { MonitorTimers } from "../extensions/lib/monitor.ts"
 import type { Exec, ExecResult } from "../extensions/lib/exec.ts"
 
@@ -533,6 +534,7 @@ test("a state change delivers exactly one progress report with the task, the las
 			timestamp: new Date(NOW).toISOString(),
 			message: { role: "assistant", content: [{ type: "toolCall", id: "call_3", name: "bash", arguments: {} }] },
 		})
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		const after = reports(harness.pi)
 		assert.equal(after.length, 2)
@@ -541,6 +543,35 @@ test("a state change delivers exactly one progress report with the task, the las
 		// And an unchanged state after that adds nothing.
 		await harness.timers.tick()
 		assert.equal(reports(harness.pi).length, 2)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("the session scan cache honors GS_MONITOR_SESSION_SCAN_TTL_MS in session-monitor", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, name: "cache", openTool: "edit" })
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file, lastStep: "edit" })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_SESSION_SCAN_TTL_MS: "1234" } })
+		assert.equal(reports(harness.pi).length, 1)
+
+		store.appendEntry(file, {
+			type: "message",
+			id: "e7",
+			parentId: "e4",
+			timestamp: new Date(NOW).toISOString(),
+			message: { role: "assistant", content: [{ type: "toolCall", id: "call_3", name: "bash", arguments: {} }] },
+		})
+		harness.clock.now += 1233
+		await harness.timers.tick()
+		assert.equal(reports(harness.pi).length, 1, "inside the configured TTL the previous scan is reused")
+
+		harness.clock.now += 1
+		await harness.timers.tick()
+		const after = reports(harness.pi)
+		assert.equal(after.length, 2)
+		assert.match(after[1] ?? "", /último paso: bash/)
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}
@@ -570,6 +601,7 @@ test("the report says the session waits for a decision while a question is pendi
 			timestamp: new Date(NOW).toISOString(),
 			message: { role: "toolResult", toolCallId: "call_1", content: "ok" },
 		})
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		const after = reports(harness.pi)
 		assert.equal(after.length, 2)
@@ -997,6 +1029,7 @@ test("a pending notice clears when the session advances or is relaunched and not
 
 		// The session advances again: the notice closes as auto-resolved with observed evidence (S4).
 		utimesSync(file, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		assert.equal(existsSync(noticePath), true, "a closed notice keeps its record")
 		const advanced = readNoticeLatest(noticePath) as {
@@ -1015,6 +1048,7 @@ test("a pending notice clears when the session advances or is relaunched and not
 
 		// It becomes stuck again, then is replaced by a newer session in the same worktree.
 		utimesSync(file, new Date(NOW - 8 * 60_000), new Date(NOW - 8 * 60_000))
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		assert.equal(readNoticeLatest(noticePath).status, "pending")
 
@@ -1026,6 +1060,7 @@ test("a pending notice clears when the session advances or is relaunched and not
 			mtimeMs: NOW - 60_000,
 		})
 		store.writeTask({ id: "t2", parentSessionId: ORCHESTRATOR, sessionPath: relaunched })
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		const relaunchedRecord = readNoticeLatest(noticePath) as {
 			status?: string
@@ -1074,6 +1109,7 @@ test("a pending notice and progress record for a closed session are pruned when 
 			worktree: WORKTREE_ROOT,
 			mtimeMs: NOW - 60_000,
 		})
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 
 		assert.equal(existsSync(oldNotice), true, "a ghost notice closes with a record instead of vanishing")
@@ -1539,6 +1575,7 @@ test("a pending notice closes as auto-resolved with observed evidence when its s
 		// disappearance, unlike a transient scan miss while the lease is still live (R4-ghostclose).
 		writeSessionLease(store.notices, CHILD, NOW - 100_000, 60_000, NOW - 40_000)
 		rmSync(file)
+		harness.clock.now += SESSION_SCAN_CACHE_TTL_MS
 		await harness.timers.tick()
 		assert.equal(existsSync(noticePath), true, "the closed notice must keep a record")
 		const closed = readNoticeLatest(noticePath) as {

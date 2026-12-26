@@ -151,7 +151,13 @@ import {
 	type SessionState,
 	type SessionStateScan,
 } from "./lib/session-state.ts"
-import { resolveSessionsRoot } from "./lib/sessions.ts"
+import {
+	presenceSessionHash,
+	readLivePresence,
+	readSessionScanCacheTtlMs,
+	resolvePresenceRoot,
+	resolveSessionsRoot,
+} from "./lib/sessions.ts"
 import {
 	readSubagentTasks,
 	resolveSubagentTasksRoot,
@@ -160,6 +166,12 @@ import {
 	watchSubagentTasks,
 	type SubagentTask,
 } from "./lib/subagent-tasks.ts"
+import {
+	filterTasksForWorkspace,
+	registerWorkspaceSessionStart,
+	workspaceSessionFilterIds,
+	workspaceSessionScope,
+} from "./lib/workspace.ts"
 
 export const COMMAND = "session-monitor"
 export const INTERVAL_ENV = "GS_MONITOR_SESSIONS_INTERVAL_MS"
@@ -269,7 +281,9 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const subagentThresholdMs = readIntervalMs(env, SUBAGENT_STALL_ENV, SUBAGENT_STALL_MS)
 	const noticeMaxRetries = readNoticeMaxRetries(env)
 	const registry = deps.registry ?? monitorRegistry
+	registerWorkspaceSessionStart(pi, env)
 	const sessionsRoot = resolveSessionsRoot({ env, homeDir: env.HOME })
+	const presenceRoot = resolvePresenceRoot({ env, homeDir: env.HOME, sessionsRoot })
 	const promptRoot = resolvePromptWatchRoot({ env, sessionsRoot })
 	const progressRoot = resolveProgressRoot({ env, sessionsRoot })
 	const noticeRoot = resolveNoticeRoot({ env, sessionsRoot })
@@ -279,11 +293,12 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const gitEvidenceCache = createGitEvidenceCache(readIntervalMs(env, NOTICE_GIT_CACHE_TTL_ENV, NOTICE_GIT_CACHE_TTL_MS))
 	/** Last activity observed per session, so lease heartbeats renew only on a real heartbeat/change (S15). */
 	const observedActivity = new Map<string, number>()
-	// One reader per activation: a session file is parsed again only when it changed.
-	const reader = createSessionStateReader()
+	// One reader per activation: a session file is parsed again only when it changed, and the whole scan is reused
+	// inside the short scan-cache TTL (GS_MONITOR_SESSION_SCAN_TTL_MS) unless the store directory mtime changes.
+	const reader = createSessionStateReader({ scanCacheTtlMs: readSessionScanCacheTtlMs(env), now })
 	/** The prompt of this session that is open right now, announced once (S15). */
 	let pending: PromptAnnouncement | undefined
-	/** What this activation already delivered into its own session, so one state change is one report (S22). */
+	/** One-shot deliveries of this activation: each state change and prompt announcement travels exactly once (S15/S22). */
 	const delivered = new Set<string>()
 
 	const monitor = createMonitor<MonitorContext>({
@@ -295,9 +310,16 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		refresh: async (ctx) => {
 			const lines: string[] = []
 			const nowMs = now()
+			const own = ownSessionId(ctx as SessionContext)
+			const scope = workspaceSessionScope({ env, sessionsRoot })
+			for (const failure of scope.failures) lines.push(degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
 			let scan
 			try {
-				scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
+				scan = reader.scan(sessionsRoot, {
+					nowMs,
+					thresholdMs,
+					sessionIds: workspaceSessionFilterIds(scope, own),
+				})
 			} catch (error) {
 				return [degradedLine(COMMAND, errorCause(error))]
 			}
@@ -306,7 +328,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			let tasks: SubagentTask[] = []
 			let delegations: Map<string, Delegation>
 			try {
-				tasks = readSubagentTasks(tasksRoot)
+				tasks = filterTasksForWorkspace(readSubagentTasks(tasksRoot), scope, own)
 				delegations = delegationIndex(tasks)
 			} catch (error) {
 				// A store that was never created only means no session was delegated; anything else is reported.
@@ -324,7 +346,6 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				// An unreadable prompt store degrades through the delivery path; it never stops the progress report.
 			}
 
-			const own = ownSessionId(ctx as SessionContext)
 			const routingLive = liveRoutingIds(scan.sessions, own, nowMs, noticeRoot)
 			const liveIds = liveSessionIds(scan.sessions)
 			try {
@@ -454,11 +475,17 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	async function refreshNoticesForTurn(own: string | undefined): Promise<string[]> {
 		const lines: string[] = []
 		const nowMs = now()
-		const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
+		const scope = workspaceSessionScope({ env, sessionsRoot })
+		for (const failure of scope.failures) lines.push(degradedLine(COMMAND, `${failure.scope}: ${failure.cause}`))
+		const scan = reader.scan(sessionsRoot, {
+			nowMs,
+			thresholdMs,
+			sessionIds: workspaceSessionFilterIds(scope, own),
+		})
 		let tasks: SubagentTask[] = []
 		let delegations: Map<string, Delegation>
 		try {
-			tasks = readSubagentTasks(tasksRoot)
+			tasks = filterTasksForWorkspace(readSubagentTasks(tasksRoot), scope, own)
 			delegations = delegationIndex(tasks)
 		} catch (error) {
 			delegations = new Map()
@@ -564,9 +591,10 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	/** The delegation of one session, so its prompt announcement reaches its orchestrator. */
 	function delegationOfSession(ctx: SessionContext): Delegation | undefined {
 		try {
-			const index = delegationIndex(readSubagentTasks(tasksRoot))
-			const file = ctx.sessionManager?.getSessionFile?.()
+			const scope = workspaceSessionScope({ env, sessionsRoot })
 			const id = ownSessionId(ctx)
+			const index = delegationIndex(filterTasksForWorkspace(readSubagentTasks(tasksRoot), scope, id))
+			const file = ctx.sessionManager?.getSessionFile?.()
 			if (file !== undefined && file.length > 0) {
 				const byFile = index.get(file)
 				if (byFile !== undefined) return byFile
@@ -671,7 +699,12 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		if (ownId === undefined) return undefined
 		try {
 			const nowMs = now()
-			const scan = reader.scan(sessionsRoot, { nowMs, thresholdMs })
+			const scope = workspaceSessionScope({ env, sessionsRoot })
+			const scan = reader.scan(sessionsRoot, {
+				nowMs,
+				thresholdMs,
+				sessionIds: workspaceSessionFilterIds(scope, ownId),
+			})
 			const self = scan.sessions.find((session) => session.sessionId === ownId)
 			if (self === undefined) return undefined
 			return orchestratorOf(scan.sessions, self, liveRoutingIds(scan.sessions, ownId, nowMs, noticeRoot))
