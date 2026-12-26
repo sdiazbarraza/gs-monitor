@@ -243,22 +243,26 @@ function guardEntry(result: TurnEndResult | undefined): { continue?: boolean; co
 	return { continue: result?.continue, content: String(entry.content ?? "") }
 }
 
-test("S5 regression: queued, waiting and idle running children never order subagent_continue and never block turn_end", async () => {
+test("S1/S5 regression: older queued, waiting and idle running children never order subagent_continue but still block a turn with own work", async () => {
 	const idleAt = NOW - 10 * 60_000
 	for (const status of ["queued", "waiting"] as const) {
 		await withHarness({ tasks: [{ id: `t-${status}`, status, lastActivityAt: idleAt }] }, async (harness) => {
 			await harness.emitTool("write", { path: "src/a.ts", content: "x" })
 			const result = await harness.turnEnd()
-			assert.notEqual(result?.continue, true, `${status} must not block the turn`)
-			assert.doesNotMatch(JSON.stringify(result ?? {}), /subagent_continue/)
+			assert.equal(result?.continue, true, `${status} must not suppress the block under #65`)
+			const content = String(result?.entries?.at(-1)?.content ?? "")
+			assert.doesNotMatch(content, /subagent_continue/)
+			assert.match(content, /subagent_run/)
+			assert.match(content, new RegExp(`t-${status}`))
 		})
 	}
 	await withHarness({ tasks: [{ id: "t-running-idle", status: "running", lastActivityAt: idleAt }] }, async (harness) => {
 		await harness.emitTool("write", { path: "src/a.ts", content: "x" })
 		const result = await harness.turnEnd()
-		assert.equal(result?.continue ?? false, false, "an idle running child must not block the turn")
+		assert.equal(result?.continue, true, "an idle running child must not suppress the block under #65")
 		const content = result?.entries?.map((entry) => String(entry.content ?? "")).join("\n") ?? ""
 		assert.doesNotMatch(content, /subagent_continue/)
+		assert.match(content, /subagent_run/)
 		assert.match(content, /subagent_send_message/)
 		assert.match(content, /urgent:\s*true/)
 		assert.match(content, /t-running-idle/)

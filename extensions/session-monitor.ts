@@ -55,10 +55,11 @@
  * turn are classified by tool and command: writes/edits count for `gentle-ai-worker`, tests/builds/container commands
  * for `gentle-ai-runner`, reads/searches never count. If the orchestrator did delegable work itself, `turn_end`
  * appends one hidden `custom_message` (`gs-monitor.delegation`, `display: false`) naming the exact `subagent_run` with
- * profile, task and edit surfaces plus the observed tools/paths/commands, and returns `continue: true`. A
- * non-finished child of this session (`queued`, `running`, `waiting`) never blocks the turn and never orders
- * `subagent_continue`; a quiet `running` child only carries a non-blocking `subagent_send_message(... urgent: true)`
- * suggestion with its concrete id. Finished children demand executable `subagent_continue` with the concrete id.
+ * profile, task and edit surfaces plus the observed tools/paths/commands, and returns `continue: true`. A turn that
+ * launched `subagent_run` or `subagent_continue` in that same turn never blocks, even with older non-finished children
+ * still running. Older non-finished children (`queued`, `running`, `waiting`) no longer suppress the block; a quiet
+ * `running` child only carries a non-blocking `subagent_send_message(... urgent: true)` suggestion with its concrete
+ * id inside the blocked message. Finished children demand executable `subagent_continue` with the concrete id.
  * Organic mode, an undeterminable mode, a child session (`GENTLE_PI_AGENTS_CHILD=1`) or a turn with no delegable
  * observations never blocks; every mode/store read failure degrades to one `no disponible` line with its cause and
  * lets the turn close. The guard never launches delegation by itself.
@@ -92,6 +93,7 @@ import {
 import {
 	DELEGATION_MESSAGE_TYPE,
 	delegationGuardDecision,
+	isDelegationLaunchEvent,
 	observeToolEvent,
 	resolveOrchestratorMode,
 	type DelegationObservation,
@@ -346,6 +348,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	const delivered = new Set<string>()
 	/** Real Pi tool events of the current turn that count as delegable work (full-delegation guard, S1-S5). */
 	const delegableObservations: DelegationObservation[] = []
+	/** Whether the current turn launched `subagent_run`/`subagent_continue` (full-delegation guard, S2). */
+	let delegatedInTurn = false
 	/** S9: the last periodic `[session-monitor]` list and when it was delivered, so it refreshes every N minutes. */
 	let lastSessionReport: { text: string; atMs: number } | undefined
 	const progressRepeatMs = readProgressRepeatMs(env)
@@ -459,10 +463,12 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		observations: readonly DelegationObservation[],
 		ctx: SessionContext,
 		own: string,
+		delegatedInTurn: boolean,
 	): Promise<{ entry?: DeliveredMessage & { type: "custom_message" }; block?: boolean; failure?: string }> {
 		if (observations.length === 0) return {}
 		// Only an orchestrating session is guarded; a subagent child doing its own work is normal.
 		if (env.GENTLE_PI_AGENTS_CHILD === "1") return {}
+		if (delegatedInTurn) return {}
 		const mode = resolveOrchestratorMode({
 			env,
 			cwd: ctx.cwd,
@@ -482,6 +488,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			observations,
 			mode,
 			tasks,
+			delegatedInTurn,
 			nowMs: now(),
 			thresholdMs: subagentThresholdMs,
 			command: COMMAND,
@@ -1012,6 +1019,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			ctx: SessionContext,
 		) => {
 			const observed = delegableObservations.splice(0, delegableObservations.length)
+			const delegatedThisTurn = delegatedInTurn
+			delegatedInTurn = false
 			try {
 				if (!monitor.isActive()) return undefined
 				const own = ownSessionId(ctx)
@@ -1022,7 +1031,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				const notices = deliverPendingNotices(pendingRead.notices, ctx)
 				const blockingNotices = notices.some((notice) => isBlockingNotice(notice))
 				// S1-S6: block a full-delegation orchestrator that did delegable work itself and re-inject the exact call.
-				const guard = await delegationGuardForTurn(observed, ctx, own)
+				const guard = await delegationGuardForTurn(observed, ctx, own, delegatedThisTurn)
 				if (guard.failure !== undefined) notify(ctx, guard.failure, "warning")
 				if (!blockingNotices && guard.entry === undefined) return undefined
 				const entries = Array.isArray(event?.entries) ? [...event.entries] : []
@@ -1049,6 +1058,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	pi.on("tool_execution_start", (event: { toolName?: unknown; args?: unknown; toolCallId?: unknown }, ctx: SessionContext) => {
 		try {
 			if (!monitor.isActive()) return
+			if (isDelegationLaunchEvent(event)) delegatedInTurn = true
 			const observation = observeToolEvent(event, ctx.cwd)
 			if (observation !== undefined) delegableObservations.push(observation)
 		} catch {
@@ -1058,6 +1068,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 
 	pi.on("turn_start", () => {
 		delegableObservations.length = 0
+		delegatedInTurn = false
 	})
 
 	pi.on("message_start", async (event: { message?: unknown }, ctx: SessionContext) => {
