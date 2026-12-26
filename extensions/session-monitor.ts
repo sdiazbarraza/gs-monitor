@@ -439,8 +439,19 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 		touchObservedLeases(scan, own, nowMs, lines)
 		const routingLive = liveRoutingIds(scan.sessions, own, nowMs, noticeRoot)
 		const candidates: NoticeCandidate[] = []
+		// S1: an open blocking prompt makes its session blocked even when the session file kept no ask call open.
+		const openPrompts = new Map<string, PromptAnnouncement>()
+		try {
+			for (const announcement of parsePromptAnnouncements(promptRoot).announcements) {
+				if (nowMs - announcement.announcedAtMs < PROMPT_ANNOUNCEMENT_MAX_AGE_MS) openPrompts.set(announcement.sessionId, announcement)
+			}
+		} catch {
+			// An unreadable prompt store degrades through the delivery path; it never stops the notice reconciliation.
+		}
 		for (const session of scan.sessions) {
-			if (session.phase !== "idle" && session.phase !== "stalled") continue
+			const promptAnnouncement = openPrompts.get(session.sessionId)
+			const blocked = session.phase === "pending" || session.phase === "defect" || promptAnnouncement !== undefined
+			const stuck = session.phase === "idle" || session.phase === "stalled"
 			const delegation = delegationOf(session, delegations)
 			let orchestratorSessionId = delegation?.orchestratorSessionId
 			if (orchestratorSessionId === undefined) {
@@ -454,8 +465,18 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				}
 			}
 			if (orchestratorSessionId === undefined) continue
-			const subdivide = subdivideRuleApplies(session, tasks, nowMs, subagentThresholdMs)
-			candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
+			if (stuck) {
+				// S6: an idle session that ended its turn without orchestrator_send_message carries its last reply.
+				if (session.phase === "idle" && session.lastTurnText !== undefined && session.turnUsedOrchestratorSend !== true) {
+					const reply: NoticeCandidate = { session, orchestratorSessionId, kind: "reply", replyText: session.lastTurnText }
+					if (session.lastAssistantEntryKey !== undefined) reply.replyKey = session.lastAssistantEntryKey
+					candidates.push(reply)
+					continue
+				}
+				const subdivide = subdivideRuleApplies(session, tasks, nowMs, subagentThresholdMs)
+				candidates.push(subdivide ? { session, orchestratorSessionId, subdivide: true } : { session, orchestratorSessionId })
+				continue
+			}
 		}
 		try {
 			const synced = await syncNoticeRecords(noticeRoot, candidates, scan.sessions, nowMs, (session) =>

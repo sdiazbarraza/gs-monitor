@@ -146,6 +146,12 @@ export interface SessionState {
 	lastStep: string | undefined
 	/** The last non-empty line of assistant text on the active branch, when the session produced one. */
 	lastAssistant: string | undefined
+	/** S6: the assistant text of the current turn (since the last active user message, joined), when it produced one. */
+	lastTurnText?: string
+	/** S6: whether the last turn called `orchestrator_send_message`, so the reply already reached the orchestrator. */
+	turnUsedOrchestratorSend?: boolean
+	/** S6: identity of the entry carrying the last assistant text of the turn, to dedupe the reply notice. */
+	lastAssistantEntryKey?: string
 	/** The asking tool of a `pending` or `defect` session. */
 	questionTool: string | undefined
 	lastActivityMs: number
@@ -285,6 +291,12 @@ interface ParsedSession {
 	lastStep: string | undefined
 	/** The last non-empty line of assistant text on the active branch. */
 	lastAssistant: string | undefined
+	/** S6: the assistant text of the current turn (since the last active user message, joined). */
+	lastTurnText: string | undefined
+	/** S6: whether that turn called `orchestrator_send_message`. */
+	turnUsedOrchestratorSend: boolean
+	/** S6: identity of the entry carrying that turn's last assistant text. */
+	lastAssistantEntryKey: string | undefined
 }
 
 const RANK: Record<SessionPhase, number> = { pending: 0, defect: 1, stalled: 2, idle: 3, advancing: 4 }
@@ -577,6 +589,9 @@ function stateOf(
 		openTool: parsed.openTool,
 		lastStep: parsed.lastStep,
 		lastAssistant: parsed.lastAssistant,
+		lastTurnText: parsed.lastTurnText,
+		turnUsedOrchestratorSend: parsed.turnUsedOrchestratorSend,
+		lastAssistantEntryKey: parsed.lastAssistantEntryKey,
 		questionTool: ask?.tool,
 	}
 	return state
@@ -669,6 +684,9 @@ function parseSessionFile(file: string): ParsedSession {
 		openTool: undefined,
 		lastStep: undefined,
 		lastAssistant: undefined,
+		lastTurnText: undefined,
+		turnUsedOrchestratorSend: false,
+		lastAssistantEntryKey: undefined,
 	}
 	const results = new Set<string>()
 	for (const entry of entries) {
@@ -677,6 +695,9 @@ function parseSessionFile(file: string): ParsedSession {
 			results.add(message.toolCallId)
 		}
 	}
+	// S6: the assistant text of the current turn and whether that turn already reached the orchestrator.
+	let turnTexts: string[] = []
+	let turnUsedSend = false
 	const calls: { entryId: string; callId: string; tool: string; args: unknown }[] = []
 	for (const entry of entries) {
 		const id = typeof entry.id === "string" ? entry.id : undefined
@@ -707,13 +728,23 @@ function parseSessionFile(file: string): ParsedSession {
 		if (!onActive || entry.type !== "message") continue
 		const message = entry.message as Record<string, unknown> | undefined
 		if (message === undefined || typeof message !== "object") continue
-		if (message.role === "user" && parsed.firstUserText === undefined) {
-			parsed.firstUserText = cap(firstLine(messageText(message.content)))
+		if (message.role === "user") {
+			if (parsed.firstUserText === undefined) parsed.firstUserText = cap(firstLine(messageText(message.content)))
+			// A new user message opens a new turn: the previous reply is no longer the turn's answer.
+			turnTexts = []
+			turnUsedSend = false
+			parsed.lastAssistantEntryKey = undefined
+			continue
 		}
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue
 		for (const part of message.content as Record<string, unknown>[]) {
 			if (part === null || typeof part !== "object") continue
 			if (part.type === "text") {
+				const raw = typeof part.text === "string" ? part.text.trim() : ""
+				if (raw.length > 0) {
+					turnTexts.push(raw)
+					parsed.lastAssistantEntryKey = id
+				}
 				const line = lastNonEmptyLine(part.text)
 				if (line !== undefined) parsed.lastAssistant = line
 				continue
@@ -722,6 +753,7 @@ function parseSessionFile(file: string): ParsedSession {
 			const callId = typeof part.id === "string" ? part.id : undefined
 			const tool = typeof part.name === "string" ? part.name : undefined
 			if (callId === undefined || tool === undefined) continue
+			if (tool === "orchestrator_send_message") turnUsedSend = true
 			// The last call of the branch is the last observed step, answered or not.
 			parsed.lastStep = tool
 			if (results.has(callId)) continue
@@ -733,6 +765,8 @@ function parseSessionFile(file: string): ParsedSession {
 		if (ASK_TOOL.test(last.tool)) parsed.openAsk = askOf(last)
 		else parsed.openTool = last.tool
 	}
+	parsed.lastTurnText = turnTexts.length === 0 ? undefined : turnTexts.join(" ")
+	parsed.turnUsedOrchestratorSend = turnUsedSend
 	return parsed
 }
 

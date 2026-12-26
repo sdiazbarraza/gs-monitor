@@ -2929,3 +2929,97 @@ test("a dead-letter escalation stays a single visible line even when record fiel
 	assert.equal(prLine.includes("\n"), false, `PR escalation has a line break: ${JSON.stringify(prLine)}`)
 	assert.match(prLine, /PR #7/)
 })
+
+// ---------------------------------------------------------------- S6: unsent reply notice
+
+test("an idle session that ended its turn without orchestrator_send_message delivers its last assistant text as a pending notice (S6)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			assistantText: "Listo: moví el panel\nlos tests quedaron 25/25",
+			mtimeMs: NOW - 8 * 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "10" } })
+
+		const record = readNoticeLatest(noticeLogPath(store, CHILD)) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.equal(record.kind, "reply")
+		assert.match(String(record.replyText ?? ""), /Listo: moví el panel/)
+		assert.match(String(record.replyText ?? ""), /los tests quedaron 25\/25/)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string; display?: boolean } }
+			| undefined
+		assert.equal(injected?.message?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(injected?.message?.display, false)
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /respuesta sin enviar/)
+		assert.match(content, /Listo: moví el panel/)
+		assert.match(content, /los tests quedaron 25\/25/)
+		assert.match(content, /orchestrator_send_message/)
+
+		const turnEnd = {
+			type: "turn_end",
+			turnIndex: 0,
+			message: {},
+			toolResults: [],
+			outcome: "completed",
+			entries: [],
+			context: {},
+			messageEntryId: "m1",
+			toolResultEntryIds: [],
+			continue: false,
+		}
+		const ended = (await harness.pi.emit("turn_end", turnEnd, harness.ctx))[0] as { continue?: boolean } | undefined
+		assert.equal(ended?.continue, true)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a session that already used orchestrator_send_message in its turn does not get a reply notice (S6)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, persona: "polar", mtimeMs: NOW - 8 * 60_000 })
+		store.appendEntry(file, {
+			type: "message",
+			id: "e9",
+			parentId: "e2",
+			timestamp: new Date(NOW).toISOString(),
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "call_send", name: "orchestrator_send_message", arguments: {} },
+					{ type: "text", text: "ya lo reporté" },
+				],
+			},
+		})
+		store.appendEntry(file, {
+			type: "message",
+			id: "e10",
+			parentId: "e9",
+			timestamp: new Date(NOW).toISOString(),
+			message: { role: "toolResult", toolCallId: "call_send", content: "ok" },
+		})
+		utimesSync(file, new Date(NOW - 8 * 60_000), new Date(NOW - 8 * 60_000))
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_NOTICE_MAX_RETRIES: "10" } })
+
+		const record = readNoticeLatest(noticeLogPath(store, CHILD)) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.notEqual(record.kind, "reply")
+		assert.equal(record.replyText, undefined)
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		assert.doesNotMatch(String(injected?.message?.content ?? ""), /respuesta sin enviar/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
