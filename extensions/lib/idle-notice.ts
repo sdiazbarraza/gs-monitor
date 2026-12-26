@@ -87,8 +87,19 @@ export const NOTICE_ACK_RETRY_MS = 50
 export const NOTICE_ACK_RETRY_MS_ENV = "GS_MONITOR_NOTICE_ACK_RETRY_MS"
 /** Bound on the assistant line and other free-text fields carried by a notice. */
 export const NOTICE_TEXT_MAX = 120
+/** S6: bound of the delivered turn reply text (larger than the one-line assistant evidence). */
+export const NOTICE_REPLY_MAX = 800
+/** S1: bound of the open-question text and of the alternatives carried by a question notice. */
+export const NOTICE_QUESTION_MAX = 300
 const NOTICE_FIELD_MAX = 80
 const NOTICE_COMMIT_MAX = 100
+const NOTICE_ALTERNATIVES_MAX = 8
+
+/** S1/S6: what a pending notice is about: a stuck session (absent), an open question, or an unsent turn reply. */
+export type NoticeKind = "question" | "reply" | "heartbeat"
+
+/** The observed phase of a notice: stuck phases plus the two question phases. */
+export type NoticePhase = "idle" | "stalled" | "pending" | "defect" | "advancing"
 
 /** One pending notice: the stuck session and what the orchestrator has to do about it. */
 export interface IdleNoticeRecord {
@@ -102,7 +113,21 @@ export interface IdleNoticeRecord {
 	worktree?: string
 	cwd: string
 	minutes: number
-	phase: "idle" | "stalled"
+	phase: NoticePhase
+	/** S1/S6: absent for a stuck-session notice; "question" or "reply" for the new pending kinds. */
+	kind?: NoticeKind
+	/** S1: the open question this session is blocked on. */
+	question?: string
+	/** S1: the alternatives the open question offered, as the prompt shows them. */
+	alternatives?: string[]
+	/** S6: the last assistant text of an idle session that ended its turn without orchestrator_send_message. */
+	replyText?: string
+	/** S6: identity of that reply, so a later reply reopens a notice whose previous one was resolved. */
+	replyKey?: string
+	/** S8: bucket of the heartbeat interval this progress heartbeat belongs to. */
+	heartbeatAtMs?: number
+	/** S8: the delegated work ended (final heartbeat); once set, the heartbeat becomes a blocking obligation. */
+	finished?: boolean
 	lastStep?: string
 	issue?: number
 	branch?: string
@@ -199,6 +224,13 @@ export type NoticeClosureInput =
 
 /** The bounded evidence read from a stuck session and its worktree when a notice is built. */
 export interface NoticeEvidence {
+	kind?: NoticeKind
+	question?: string
+	alternatives?: string[]
+	replyText?: string
+	replyKey?: string
+	heartbeatAtMs?: number
+	finished?: boolean
 	lastStep?: string
 	issue?: number
 	branch?: string
@@ -224,6 +256,14 @@ export interface NoticeRecordScan {
 export interface NoticeCandidate {
 	session: SessionState
 	orchestratorSessionId: string
+	/** S1/S6/S8: absent for a stuck session; question, reply or progress heartbeat otherwise. */
+	kind?: NoticeKind
+	question?: string
+	alternatives?: string[]
+	replyText?: string
+	replyKey?: string
+	heartbeatAtMs?: number
+	finished?: boolean
 	/** True when the S14 subdivision rule applies: issue in course and every running subagent stopped. */
 	subdivide?: boolean
 }
@@ -260,7 +300,16 @@ export function noticeRecordOf(
 		tab,
 		cwd: session.cwd ?? "desconocido",
 		minutes: session.minutes,
-		phase: session.phase === "stalled" ? "stalled" : "idle",
+		phase:
+			session.phase === "stalled"
+				? "stalled"
+				: session.phase === "pending"
+					? "pending"
+					: session.phase === "defect"
+						? "defect"
+						: session.phase === "advancing"
+							? "advancing"
+							: "idle",
 		orchestratorSessionId,
 		firstSeenAtMs,
 		updatedAtMs: nowMs,
@@ -284,6 +333,28 @@ export function noticeRecordOf(
 		const lastAssistant = boundedLine(evidence.lastAssistant, NOTICE_TEXT_MAX)
 		if (lastAssistant !== undefined) record.lastAssistant = lastAssistant
 	}
+	if (evidence.kind !== undefined) record.kind = evidence.kind
+	if (evidence.question !== undefined) {
+		const question = boundedText(evidence.question, NOTICE_QUESTION_MAX)
+		if (question !== undefined) record.question = question
+	}
+	if (evidence.alternatives !== undefined) {
+		const alternatives = evidence.alternatives
+			.map((label) => boundedLine(label, NOTICE_FIELD_MAX))
+			.filter((label): label is string => label !== undefined)
+			.slice(0, NOTICE_ALTERNATIVES_MAX)
+		if (alternatives.length > 0) record.alternatives = alternatives
+	}
+	if (evidence.replyText !== undefined) {
+		const replyText = boundedText(evidence.replyText, NOTICE_REPLY_MAX)
+		if (replyText !== undefined) record.replyText = replyText
+	}
+	if (evidence.replyKey !== undefined) {
+		const replyKey = boundedLine(evidence.replyKey, NOTICE_FIELD_MAX)
+		if (replyKey !== undefined) record.replyKey = replyKey
+	}
+	if (evidence.heartbeatAtMs !== undefined && Number.isFinite(evidence.heartbeatAtMs)) record.heartbeatAtMs = evidence.heartbeatAtMs
+	if (evidence.finished === true) record.finished = true
 	if (evidence.subdivide === true) record.subdivide = true
 	if (evidence.gitError !== undefined) {
 		const gitError = boundedLine(evidence.gitError, NOTICE_TEXT_MAX)
@@ -1114,31 +1185,89 @@ export function formatNoticeReminder(notices: readonly IdleNoticeRecord[], comma
 	return notices
 		.slice()
 		.sort((left, right) => left.sessionId.localeCompare(right.sessionId))
-		.map((notice) => {
-			const phase = notice.phase === "stalled" ? "pegada dentro de una llamada" : "en idle"
-			const worktree = notice.worktree === undefined ? "" : ` · worktree ${notice.worktree}`
-			const lastStep = boundedLine(notice.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
-			const issue = notice.issue === undefined ? "no disponible" : `#${notice.issue}`
-			const gitCause = boundedLine(notice.gitError, NOTICE_FIELD_MAX)
-			const unavailable = gitCause === undefined ? "no disponible" : `no disponible (${gitCause})`
-			const branch = boundedLine(notice.branch, NOTICE_FIELD_MAX) ?? unavailable
-			const lastCommit = boundedLine(notice.lastCommit, NOTICE_COMMIT_MAX) ?? unavailable
-			const dirty = notice.dirty === undefined ? unavailable : String(notice.dirty)
-			const lastAssistant = boundedLine(notice.lastAssistant, NOTICE_TEXT_MAX) ?? "no disponible"
-			const action =
-				notice.subdivide === true
-					? `acción obligatoria: subdividir la issue ${issue} — todos sus subagentes están en idle o detenidos; dejá un listado TODO explícito de las subtareas restantes y relanzá workers con subagent_run; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
-					: `acción obligatoria: herdr tab close <tab> (la pestaña de ${notice.persona} en ${notice.tab}); gs-tab ${notice.persona} desde ${notice.tab}; orchestrator_send_message con el trabajo pendiente; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
-			const body = [
-				`${command} · aviso PENDIENTE de ${notice.persona} · ${notice.project} · sesión ${notice.sessionId}`,
-				`${notice.minutes} min sin avance · ${phase} · tab/worktree ${notice.tab}${worktree} · cwd ${notice.cwd} · último paso ${lastStep}`,
-				`issue ${issue} · rama ${branch} · último commit ${lastCommit} · dirty ${dirty}`,
-				`último texto de ${notice.persona}: ${lastAssistant}`,
-				action,
-			].join("\n")
-			return sessionMessage(notice.persona, notice.sessionId, body)
-		})
+		.map((notice) => formatOneNoticeReminder(notice, command))
 		.join("\n\n")
+}
+
+/**
+ * S8: a progress heartbeat while the work goes on is informational; anything else (including the final heartbeat)
+ * is an obligation that blocks ending the orchestrator's turn.
+ */
+export function isBlockingNotice(notice: IdleNoticeRecord): boolean {
+	return notice.kind !== "heartbeat" || notice.finished === true
+}
+
+/** One notice reminder, shaped by what the notice is about: heartbeat, stuck session, open question or unsent reply. */
+function formatOneNoticeReminder(notice: IdleNoticeRecord, command: string): string {
+	const phase =
+		notice.phase === "stalled"
+			? "pegada dentro de una llamada"
+			: notice.phase === "pending" || notice.phase === "defect"
+				? "en espera de decisión"
+				: notice.phase === "advancing"
+					? "avanzando"
+					: "en idle"
+	const worktree = notice.worktree === undefined ? "" : ` · worktree ${notice.worktree}`
+	const lastStep = boundedLine(notice.lastStep, NOTICE_FIELD_MAX) ?? "no disponible"
+	const issue = notice.issue === undefined ? "no disponible" : `#${notice.issue}`
+	const gitCause = boundedLine(notice.gitError, NOTICE_FIELD_MAX)
+	const unavailable = gitCause === undefined ? "no disponible" : `no disponible (${gitCause})`
+	const branch = boundedLine(notice.branch, NOTICE_FIELD_MAX) ?? unavailable
+	const lastCommit = boundedLine(notice.lastCommit, NOTICE_COMMIT_MAX) ?? unavailable
+	const dirty = notice.dirty === undefined ? unavailable : String(notice.dirty)
+	const lastAssistant = boundedLine(notice.lastAssistant, NOTICE_TEXT_MAX) ?? "no disponible"
+	const label =
+		notice.kind === "question"
+			? " · pregunta abierta"
+			: notice.kind === "reply"
+				? " · respuesta sin enviar"
+				: notice.kind === "heartbeat"
+					? notice.finished === true
+						? " · terminó"
+						: " · heartbeat de progreso"
+					: ""
+	const lines = [
+		`${command} · aviso PENDIENTE de ${notice.persona} · ${notice.project} · sesión ${notice.sessionId}${label}`,
+		`${notice.minutes} min sin avance · ${phase} · tab/worktree ${notice.tab}${worktree} · cwd ${notice.cwd} · último paso ${lastStep}`,
+		`issue ${issue} · rama ${branch} · último commit ${lastCommit} · dirty ${dirty}`,
+	]
+	if (notice.kind === "question") {
+		const question = boundedText(notice.question, NOTICE_QUESTION_MAX) ?? "no disponible"
+		const alternatives =
+			notice.alternatives === undefined || notice.alternatives.length === 0
+				? "sin alternativas legibles"
+				: `alternativas: ${notice.alternatives.map((alternative, index) => `${index + 1} ${alternative}`).join(" · ")}`
+		lines.push(`pregunta: ${question} · ${alternatives}`)
+		if (notice.lastAssistant !== undefined) lines.push(`último texto de ${notice.persona}: ${lastAssistant}`)
+		lines.push(
+			`acción obligatoria: responder la pregunta en la sesión ${notice.persona} eligiendo una de las alternativas ofrecidas; si quedó trabada, herdr tab close <tab> (la pestaña de ${notice.persona} en ${notice.tab}) y gs-tab ${notice.persona} desde ${notice.tab}; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`,
+		)
+		return sessionMessage(notice.persona, notice.sessionId, lines.join("\n"))
+	}
+	if (notice.kind === "heartbeat") {
+		if (notice.lastAssistant !== undefined) lines.push(`último texto de ${notice.persona}: ${lastAssistant}`)
+		lines.push(
+			notice.finished === true
+				? `estado final: ${phase} · la tarea delegada terminó · acción obligatoria: revisar la sesión ${notice.persona} o relanzarla con gs-tab ${notice.persona} desde ${notice.tab}; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
+				: `continuidad de ${notice.persona}: sigue trabajando en la tarea (heartbeat cada intervalo); registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" }) cuando corresponda`,
+		)
+		return sessionMessage(notice.persona, notice.sessionId, lines.join("\n"))
+	}
+	if (notice.kind === "reply") {
+		const replyText = boundedText(notice.replyText, NOTICE_REPLY_MAX) ?? "no disponible"
+		lines.push(`respuesta de ${notice.persona}: ${replyText}`)
+		lines.push(
+			`acción obligatoria: entregar la respuesta con orchestrator_send_message; herdr tab close <tab> (la pestaña de ${notice.persona} en ${notice.tab}); gs-tab ${notice.persona} desde ${notice.tab}; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`,
+		)
+		return sessionMessage(notice.persona, notice.sessionId, lines.join("\n"))
+	}
+	const action =
+		notice.subdivide === true
+			? `acción obligatoria: subdividir la issue ${issue} — todos sus subagentes están en idle o detenidos; dejá un listado TODO explícito de las subtareas restantes y relanzá workers con subagent_run; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
+			: `acción obligatoria: herdr tab close <tab> (la pestaña de ${notice.persona} en ${notice.tab}); gs-tab ${notice.persona} desde ${notice.tab}; orchestrator_send_message con el trabajo pendiente; y registrá la decisión con resolveNotice({ sessionId: "${notice.sessionId}" })`
+	lines.push(`último texto de ${notice.persona}: ${lastAssistant}`)
+	lines.push(action)
+	return sessionMessage(notice.persona, notice.sessionId, lines.join("\n"))
 }
 
 /** In-memory, per-activation cache of the read-only git evidence, keyed by session and worktree (S20). */
@@ -1266,7 +1395,9 @@ function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord 
 		return undefined
 	}
 	const phase = record.phase
-	if (phase !== "idle" && phase !== "stalled") return undefined
+	if (phase !== "idle" && phase !== "stalled" && phase !== "pending" && phase !== "defect" && phase !== "advancing") {
+		return undefined
+	}
 	const minutes = record.minutes
 	if (typeof minutes !== "number" || !Number.isFinite(minutes)) return undefined
 	const firstSeenAtMs = record.firstSeenAtMs
@@ -1299,6 +1430,22 @@ function parseStoredRecord(record: Record<string, unknown>): StoredNoticeRecord 
 	if (typeof dirty === "number" && Number.isFinite(dirty) && dirty >= 0) base.dirty = Math.floor(dirty)
 	const lastAssistant = boundedLine(text(record.lastAssistant), NOTICE_TEXT_MAX)
 	if (lastAssistant !== undefined) base.lastAssistant = lastAssistant
+	if (record.kind === "question" || record.kind === "reply" || record.kind === "heartbeat") base.kind = record.kind
+	const question = boundedText(typeof record.question === "string" ? record.question : undefined, NOTICE_QUESTION_MAX)
+	if (question !== undefined) base.question = question
+	if (Array.isArray(record.alternatives)) {
+		const alternatives = record.alternatives
+			.map((label) => boundedLine(typeof label === "string" ? label : undefined, NOTICE_FIELD_MAX))
+			.filter((label): label is string => label !== undefined)
+			.slice(0, NOTICE_ALTERNATIVES_MAX)
+		if (alternatives.length > 0) base.alternatives = alternatives
+	}
+	const replyText = boundedText(typeof record.replyText === "string" ? record.replyText : undefined, NOTICE_REPLY_MAX)
+	if (replyText !== undefined) base.replyText = replyText
+	const replyKey = boundedLine(typeof record.replyKey === "string" ? record.replyKey : undefined, NOTICE_FIELD_MAX)
+	if (replyKey !== undefined) base.replyKey = replyKey
+	if (typeof record.heartbeatAtMs === "number" && Number.isFinite(record.heartbeatAtMs)) base.heartbeatAtMs = record.heartbeatAtMs
+	if (record.finished === true) base.finished = true
 	if (record.subdivide === true) base.subdivide = true
 	const deliveryAttempts = record.deliveryAttempts
 	if (typeof deliveryAttempts === "number" && Number.isFinite(deliveryAttempts) && deliveryAttempts >= 0) {
@@ -1451,6 +1598,15 @@ function singleLine(text: string): string {
 function boundedLine(value: string | undefined, max: number): string | undefined {
 	if (value === undefined) return undefined
 	let line = firstLine(value).replace(/\s+/g, " ").trim()
+	if (line.length === 0) return undefined
+	for (const pattern of TOKEN_PATTERNS) line = line.replace(pattern, "[redactado]")
+	return line.length <= max ? line : `${line.slice(0, max - 1)}…`
+}
+
+/** Collapses a whole multi-line text into one redacted line, bounded to `max` characters. */
+function boundedText(value: string | undefined, max: number): string | undefined {
+	if (value === undefined) return undefined
+	let line = value.replace(/\s+/g, " ").trim()
 	if (line.length === 0) return undefined
 	for (const pattern of TOKEN_PATTERNS) line = line.replace(pattern, "[redactado]")
 	return line.length <= max ? line : `${line.slice(0, max - 1)}…`
