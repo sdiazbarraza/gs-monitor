@@ -58,6 +58,16 @@ Inside herdr, Gentle Shell exports `HERDR_WORKSPACE_ID` in every pane of a works
 - **Read-only Gentle Shell stores** — the session store, `gentle-agents/tasks` and `gentle-agents/presence` are never written. A missing, corrupt or unreadable workspace registry degrades to a `no disponible` line with its cause (the readable records still count) and never breaks the session.
 - **Outside herdr** — when `HERDR_WORKSPACE_ID` is missing or empty, no registry file is written and every store stays at the legacy global `<sessions root>/.gs-monitor/<kind>` (and `<notices root>/prs` for PR notices), exactly as before.
 
+### Live sessions from the herdr socket API
+
+Inside herdr, `session-monitor` and `session-state` discover the live sessions from herdr's socket API instead of scanning the Gentle Shell session store:
+
+- **Socket source** — when `HERDR_SOCKET_PATH` is present (herdr exports it to every pane; `HERDR_ENV=1` falls back to `~/.config/herdr/herdr.sock`), both monitors read `herdr api snapshot` (read-only, `HERDR_BIN_PATH` selects the binary, `GS_MONITOR_HERDR_TIMEOUT_MS` bounds the call) and list one session per pane: `pane_id`, `tab_id`, `workspace_id`, `agent`, `agent_status`, `cwd`, `foreground_cwd`, `terminal_title`, plus `revision` and `state_change_seq` as the activity signal. `terminal_title` (`π - <persona> - <topico>`) gives the persona and project; `agent_status` (`working`/`idle`/`done`) gives the phase.
+- **Workspace scope** — with `HERDR_WORKSPACE_ID` present only the panes whose `workspace_id` matches it are listed; the store scan used for enrichment is no longer filtered by the workspace registry.
+- **Store still read** — the Gentle Shell session store stays the source of the session's last assistant text, pending questions (issue #45 waiting-for-input detection is not exposed by the socket), gs-monitor's notice records and progress routing. A pane is joined to its store session by `foreground_cwd`/`cwd` (and by persona when the title names one), keeping its `sessionId`; an unmatched pane is listed under `herdr:<pane_id>`.
+- **Degradation** — a missing or unreadable socket inside herdr degrades to one `no disponible` line with its cause (`socket de herdr: <ruta>: <causa>`) while the store scan keeps reporting; the read is read-only and never breaks the session.
+- **Outside herdr** — without `HERDR_SOCKET_PATH` (or `HERDR_ENV=1`) the socket is not touched and the existing store-scan path is unchanged.
+
 ## Launching a persona in a new kitty tab
 
 ```bash
@@ -529,6 +539,9 @@ Nothing here throws into the conversation. `subagent-watch` degrades the same wa
 | `GS_MONITOR_PR_INTERVAL_MS` | `60000` | Refresh interval of `pr-monitor` |
 | `GS_MONITOR_SESSIONS_DIR` | the store of the current session | Sessions root to watch instead of `~/.gentle-shell/agent/sessions` |
 | `HERDR_WORKSPACE_ID` | exported by Gentle Shell in every herdr pane | Automatic workspace scope: derived stores under `<sessions root>/.gs-monitor/workspaces/<safe id>/<kind>/` and per-workspace session filtering (sanitized ids get a short stable `-<hash>` suffix so distinct ids never collide); missing or empty keeps the global behavior |
+| `HERDR_SOCKET_PATH` | exported by herdr in every pane | Read live sessions from the herdr socket API (`herdr api snapshot`) instead of scanning the session store; missing or unreadable degrades to a `no disponible` line, absent keeps the store-scan path unchanged |
+| `HERDR_BIN_PATH` | `herdr` on PATH | herdr binary used for the read-only `api snapshot` call |
+| `GS_MONITOR_HERDR_TIMEOUT_MS` | `5000` (5 s) | Timeout of the herdr socket snapshot read |
 | `GS_MONITOR_SUBAGENT_INTERVAL_MS` | `30000` | Refresh interval of `subagent-watch` |
 | `GS_MONITOR_SUBAGENT_STALL_MS` | `300000` (5 min) | How long a `running` task may stay unchanged before `subagent-watch` reports it as stopped, and the wait it names before `subagent_cancel` |
 | `GS_MONITOR_SUBAGENT_TASKS_DIR` | `~/.gentle-shell/agent/gentle-agents/tasks` | Task store to watch instead of the default one |
@@ -635,6 +648,7 @@ gs-monitor/
 │       ├── session-progress.ts   progress records, the orchestrator addressed and the delivered report
 │       ├── registry.ts           the named start/stop pair of every monitor
 │       ├── prs.ts                gh pr list reader and check-state formatting
+│       ├── herdr-socket.ts       read-only herdr socket snapshot reader (live panes from the socket API)
 │       ├── sessions.ts           session-store scan and formatting
 │       ├── session-state.ts      session-store scan, phases, pending questions and the report
 │       ├── subagent-tasks.ts     task-store scan, phase classification and stall report
@@ -643,6 +657,7 @@ gs-monitor/
 │   ├── command.test.ts
 │   ├── gs-monitor.test.ts
 │   ├── gs-tab.test.ts
+│   ├── herdr-socket.test.ts
 │   ├── monitor.test.ts
 │   ├── prs.test.ts
 │   ├── prompt-autoanswer.test.ts
