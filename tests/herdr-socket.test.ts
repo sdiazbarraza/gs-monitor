@@ -19,11 +19,12 @@ const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve
 interface ExecCall {
 	command: string
 	args: string[]
+	timeoutMs?: number
 }
 
 function execOf(calls: ExecCall[], snapshot: string): Exec {
 	return async (command, args, options): Promise<ExecResult> => {
-		calls.push({ command, args: [...args] })
+		calls.push({ command, args: [...args], timeoutMs: options.timeoutMs })
 		if (args[0] === "api" && args[1] === "snapshot") {
 			return { status: 0, stdout: snapshot, stderr: "" }
 		}
@@ -129,7 +130,9 @@ function makePi() {
 			await command.handler(args, ctx)
 		},
 		async emit(event: string, ctx: unknown) {
-			for (const handler of handlers.get(event) ?? []) await handler({ reason: "quit" }, ctx)
+			const results: unknown[] = []
+			for (const handler of handlers.get(event) ?? []) results.push(await handler({ reason: "quit" }, ctx))
+			return results
 		},
 	}
 }
@@ -304,7 +307,7 @@ test("herdr socket reader parses snapshot agents and panes with every field per 
 			cwd: "/home/dona/Proyectos/alfa",
 		})
 		assert.equal(result.status, "ok")
-		assert.deepEqual(calls, [{ command: "/opt/herdr", args: ["api", "snapshot"] }])
+		assert.deepEqual(calls, [{ command: "/opt/herdr", args: ["api", "snapshot"], timeoutMs: 5000 }])
 		assert.deepEqual(
 			result.status === "ok" ? result.panes.map((entry) => entry.pane_id) : [],
 			["w3:p1", "w3:p2"],
@@ -592,6 +595,176 @@ test("herdr socket parsers reject malformed envelopes and the reader degrades to
 		assert.equal(empty.status === "ok" ? empty.panes.length : -1, 0)
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test("turn-end herdr reads use the bounded 1500 ms wait and its env override, degrading to no disponible while notices deliver", async () => {
+	const ORCH_ID = "01a27171-0000-7000-8000-0000000000f1"
+	const CHILD_TURN_ID = "01a27171-0000-7000-8000-0000000000f2"
+	const checkTurnEnd = async (extraEnv: Record<string, string>, expectedTimeoutMs: number): Promise<void> => {
+		const store = makeStore()
+		const dir = mkdtempSync(join(tmpdir(), "gs-monitor-herdr-turn-"))
+		try {
+			store.write({ slug: ALFA, sessionId: ORCH_ID, cwd: "/home/dona/Proyectos/alfa", persona: "orquestador", ageMs: 10 * MIN })
+			store.write({
+				slug: ALFA,
+				sessionId: CHILD_TURN_ID,
+				cwd: "/home/dona/Proyectos/alfa",
+				persona: "dona",
+				ageMs: 10 * MIN,
+				entries: [pendingChoice("call-turn")],
+			})
+			registerWorkspace(store.root, "w3", ORCH_ID, "/home/dona/Proyectos/alfa")
+			registerWorkspace(store.root, "w3", CHILD_TURN_ID, "/home/dona/Proyectos/alfa")
+			const socket = join(dir, "herdr.sock")
+			writeFileSync(socket, "")
+			const binary = makeExecutable(dir)
+			const calls: ExecCall[] = []
+			const timedOutExec: Exec = async (command, args, options): Promise<ExecResult> => {
+				calls.push({ command, args: [...args], timeoutMs: options.timeoutMs })
+				if (args[0] === "api" && args[1] === "snapshot") {
+					return { status: null, stdout: "", stderr: "", error: { message: "timeout", timedOut: true } }
+				}
+				return { status: 1, stdout: "", stderr: `sin respuesta de ${command}` }
+			}
+			const ui = makeUI()
+			const pi = makePi()
+			sessionMonitor(pi.api as never, {
+				env: {
+					GS_MONITOR_SESSIONS_DIR: store.root,
+					HERDR_SOCKET_PATH: socket,
+					HERDR_WORKSPACE_ID: "w3",
+					HERDR_BIN_PATH: binary,
+					...extraEnv,
+				},
+				exec: timedOutExec,
+				timers: makeTimers().timers,
+				now: () => NOW,
+				sleep: async () => {},
+			})
+			const ctx = makeContext(ui, ORCH_ID, "/home/dona/Proyectos/alfa")
+			await pi.run("session-monitor", "on", ctx)
+			calls.length = 0
+			ui.notices.length = 0
+			const results = await pi.emit("turn_end", ctx)
+			const snapshotCalls = calls.filter((call) => call.args[0] === "api" && call.args[1] === "snapshot")
+			assert.ok(snapshotCalls.length >= 1, "the turn-end path reads the herdr snapshot")
+			assert.equal(snapshotCalls.at(-1)?.timeoutMs, expectedTimeoutMs)
+			const degraded = ui.notices.find((entry) => entry.message.includes("no disponible"))
+			assert.ok(degraded, "a timed-out snapshot degrades to a no disponible line")
+			assert.match(
+				degraded.message,
+				new RegExp(
+					`^session-monitor · no disponible: socket de herdr: ${socket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: herdr api snapshot agotó el tiempo \\(${expectedTimeoutMs} ms\\)$`,
+					"m",
+				),
+			)
+			const entries = (results[0] as { entries?: { customType?: string }[] } | undefined)?.entries ?? []
+			assert.equal(
+				entries.some((entry) => entry.customType === "gs-monitor.notice"),
+				true,
+				"pending notices are still delivered while herdr times out",
+			)
+			await pi.emit("session_shutdown", ctx)
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+			rmSync(store.root, { recursive: true, force: true })
+		}
+	}
+	await checkTurnEnd({}, 1500)
+	await checkTurnEnd({ GS_MONITOR_HERDR_TURN_END_TIMEOUT_MS: "2345" }, 2345)
+	const socketModule = await import("../extensions/lib/herdr-socket.ts")
+	assert.equal(socketModule.HERDR_TURN_END_TIMEOUT_ENV, "GS_MONITOR_HERDR_TURN_END_TIMEOUT_MS")
+	assert.equal(socketModule.HERDR_TURN_END_TIMEOUT_MS, 1_500)
+})
+
+test("herdr pane-to-store join is deterministic across snapshot order and assigns same-persona panes newest first", async () => {
+	const { scanSessionStates, sessionStatesFromHerdr } = await import("../extensions/lib/session-state.ts")
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const store = makeStore()
+	const older = "01a27171-0000-7000-8000-000000000021"
+	const newer = "01a27171-0000-7000-8000-000000000022"
+	try {
+		store.write({ slug: ALFA, sessionId: older, cwd: "/home/dona/Proyectos/alfa", persona: "dona", ageMs: 2 * MIN })
+		store.write({ slug: ALFA, sessionId: newer, cwd: "/home/dona/Proyectos/alfa", persona: "dona", ageMs: 2 * MIN })
+		const storeSessions = scanSessionStates(store.root, { nowMs: NOW, thresholdMs: 5 * MIN }).sessions
+		const p1 = pane({ pane_id: "w3:p1", workspace_id: "w3", cwd: "/home/dona/Proyectos/alfa", foreground_cwd: "/home/dona/Proyectos/alfa", terminal_title: "π - Dona - alfa" })
+		const p2 = pane({ pane_id: "w3:p2", workspace_id: "w3", cwd: "/home/dona/Proyectos/alfa", foreground_cwd: "/home/dona/Proyectos/alfa", terminal_title: "π - Dona - alfa" })
+		const assignmentOf = (order: Record<string, unknown>[]): Record<string, string | undefined> => {
+			const states = sessionStatesFromHerdr({
+				panes: order,
+				storeSessions,
+				activity: createHerdrActivityTracker(),
+				nowMs: NOW,
+				thresholdMs: 5 * MIN,
+			})
+			const mapped: Record<string, string | undefined> = {}
+			for (const state of states) mapped[String(state.paneId)] = state.sessionId
+			return mapped
+		}
+		const firstOrder = assignmentOf([p1, p2])
+		assert.equal(firstOrder["w3:p1"], newer, "the lower pane_id claims the newest store session first")
+		assert.equal(firstOrder["w3:p2"], older, "the next pane claims the next unused store session")
+		assert.deepEqual(assignmentOf([p2, p1]), firstOrder, "swapping the snapshot order changes nothing")
+		assert.deepEqual(assignmentOf([p1, p2]), firstOrder, "the assignment is identical across refreshes")
+	} finally {
+		rmSync(store.root, { recursive: true, force: true })
+	}
+})
+
+test("a persona-less pane joins a lone store candidate at its cwd and stays unmatched with two candidates", async () => {
+	const { scanSessionStates, sessionStatesFromHerdr } = await import("../extensions/lib/session-state.ts")
+	const { createHerdrActivityTracker } = await import("../extensions/lib/herdr-socket.ts")
+	const alone = makeStore()
+	const ambiguous = makeStore()
+	const loneId = "01a27171-0000-7000-8000-000000000031"
+	const oneId = "01a27171-0000-7000-8000-000000000032"
+	const twoId = "01a27171-0000-7000-8000-000000000033"
+	try {
+		alone.write({ slug: ALFA, sessionId: loneId, cwd: "/home/dona/Proyectos/alfa", persona: "dona", ageMs: 2 * MIN })
+		const loneStores = scanSessionStates(alone.root, { nowMs: NOW, thresholdMs: 5 * MIN }).sessions
+		const lonePane = pane({
+			pane_id: "w3:p1",
+			workspace_id: "w3",
+			cwd: "/home/dona/Proyectos/alfa",
+			foreground_cwd: "/home/dona/Proyectos/alfa",
+			terminal_title: "π - alfa",
+		})
+		const lone = sessionStatesFromHerdr({
+			panes: [lonePane],
+			storeSessions: loneStores,
+			activity: createHerdrActivityTracker(),
+			nowMs: NOW,
+			thresholdMs: 5 * MIN,
+		})[0]
+		assert.equal(lone?.sessionId, loneId)
+		assert.equal(lone?.persona, "dona")
+
+		ambiguous.write({ slug: ALFA, sessionId: oneId, cwd: "/home/dona/Proyectos/alfa", persona: "dona", ageMs: 2 * MIN })
+		ambiguous.write({ slug: ALFA, sessionId: twoId, cwd: "/home/dona/Proyectos/alfa", persona: "polar", ageMs: 2 * MIN })
+		const ambiguousStores = scanSessionStates(ambiguous.root, { nowMs: NOW, thresholdMs: 5 * MIN }).sessions
+		const ambiguousPane = pane({
+			pane_id: "w3:p2",
+			workspace_id: "w3",
+			cwd: "/home/dona/Proyectos/alfa",
+			foreground_cwd: "/home/dona/Proyectos/alfa",
+			terminal_title: "π - alfa",
+		})
+		const unmatched = sessionStatesFromHerdr({
+			panes: [ambiguousPane],
+			storeSessions: ambiguousStores,
+			activity: createHerdrActivityTracker(),
+			nowMs: NOW,
+			thresholdMs: 5 * MIN,
+		})[0]
+		assert.equal(unmatched?.sessionId, "herdr:w3:p2")
+		assert.equal(unmatched?.persona, "sin persona")
+		assert.equal(unmatched?.lastAssistant, undefined)
+		assert.equal(unmatched?.question, undefined)
+		assert.equal(unmatched?.defect, undefined)
+	} finally {
+		rmSync(alone.root, { recursive: true, force: true })
+		rmSync(ambiguous.root, { recursive: true, force: true })
 	}
 })
 
