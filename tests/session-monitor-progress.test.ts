@@ -3542,3 +3542,210 @@ test("a working session with no orchestrator gets no heartbeat notice (S8)", asy
 		rmSync(store.base, { recursive: true, force: true })
 	}
 })
+
+// ---------------------------------------------------------------- waiting for input (S1-S3, S7)
+
+test("a live session waiting for input emits its final assistant text as a notice the heartbeat never replaces (S1, S2, S7)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "desplegar",
+			assistantText: "¿Aplico el despliegue en producción?\nQueda bloqueado hasta tu respuesta",
+			mtimeMs: NOW - 30_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000", GS_MONITOR_NOTICE_MAX_RETRIES: "10" },
+		})
+
+		const noticePath = noticeLogPath(store, CHILD)
+		const record = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.notEqual(record.kind, "heartbeat")
+		assert.equal(record.phase, "waiting")
+		assert.match(String(record.replyText ?? ""), /¿Aplico el despliegue en producción\?/)
+		assert.match(String(record.replyText ?? ""), /Queda bloqueado hasta tu respuesta/)
+
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { customType?: string; content?: string; display?: boolean } }
+			| undefined
+		assert.equal(injected?.message?.customType, NOTICE_MESSAGE_TYPE)
+		assert.equal(injected?.message?.display, false)
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /¿Aplico el despliegue en producción\?/)
+		assert.match(content, /Queda bloqueado hasta tu respuesta/)
+		assert.match(content, /esperando input/)
+		assert.doesNotMatch(content, /avanzando/)
+		assert.doesNotMatch(content, /heartbeat de progreso/)
+
+		// A heartbeat interval goes by: the heartbeat must never overwrite the waiting-for-input notice.
+		harness.clock.now = NOW + 60_000
+		await harness.timers.tick()
+		harness.clock.now = NOW + 120_000
+		await harness.timers.tick()
+		const later = readNoticeLatest(noticePath) as Record<string, unknown>
+		assert.equal(later.status, "pending")
+		assert.equal(later.kind, "reply")
+		assert.equal(later.phase, "waiting")
+		assert.match(String(later.replyText ?? ""), /¿Aplico el despliegue en producción\?/)
+		const laterInjected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const laterContent = String(laterInjected?.message?.content ?? "")
+		assert.match(laterContent, /¿Aplico el despliegue en producción\?/)
+		assert.match(laterContent, /Queda bloqueado hasta tu respuesta/)
+		assert.doesNotMatch(laterContent, /heartbeat de progreso/)
+		assert.doesNotMatch(laterContent, /avanzando/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("while waiting for input, the progress heartbeat reports the waiting state instead of avanzando (S3, S7)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "espera",
+			assistantText: "Necesito que confirmes el entorno antes de seguir",
+			mtimeMs: NOW - 30_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000" } })
+
+		const progress = JSON.parse(readFileSync(join(store.progress, `${CHILD}.json`), "utf8")) as {
+			phase?: string
+			waiting?: boolean
+		}
+		assert.equal(progress.phase, "waiting")
+		assert.equal(progress.waiting, true)
+
+		const delivered = reports(harness.pi)
+		assert.ok(delivered.length >= 1, "expected the progress report to be delivered")
+		assert.match(delivered[0] ?? "", /evento: esperando input/)
+		assert.match(delivered[0] ?? "", /esperando input/)
+		assert.doesNotMatch(delivered[0] ?? "", /avanzando/)
+		const list = sessionReports(harness.pi)
+		assert.match(list[0] ?? "", /estado: esperando input/)
+		assert.doesNotMatch(list[0] ?? "", /avanzando/)
+
+		// On the next heartbeat interval the session is still waiting and still never reported as advancing.
+		harness.clock.now = NOW + 60_000
+		await harness.timers.tick()
+		for (const report of reports(harness.pi)) assert.doesNotMatch(report, /avanzando/)
+		const current = JSON.parse(readFileSync(join(store.progress, `${CHILD}.json`), "utf8")) as { phase?: string }
+		assert.equal(current.phase, "waiting")
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a waiting-for-input notice keeps the final assistant text when git evidence fails and degrades to no disponible (S4)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "bloqueo",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			assistantText: "Pregunta bloqueante: ¿creo la rama desde master?",
+			mtimeMs: NOW - 30_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, { exec: (calls) => failingExec(calls) })
+
+		const record = readNoticeLatest(noticeLogPath(store, CHILD)) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.equal(record.phase, "waiting")
+		assert.match(String(record.replyText ?? ""), /Pregunta bloqueante: ¿creo la rama desde master\?/)
+		assert.equal(record.branch, undefined)
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /Pregunta bloqueante: ¿creo la rama desde master\?/)
+		assert.match(content, /rama no disponible/)
+		assert.match(content, /último commit no disponible/)
+		assertNoActions(harness.calls)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a finished delegated task whose waiting session ended with assistant text keeps the final finished heartbeat (S2/S8 regression)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			name: "fin",
+			assistantText: "Listo, quedó hecho.",
+			mtimeMs: NOW - 30_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file, status: "completed" })
+		await activate(store, { extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000" } })
+		const record = readNoticeLatest(noticeLogPath(store, CHILD)) as Record<string, unknown>
+		assert.equal(record.status, "pending")
+		assert.equal(record.kind, "heartbeat")
+		assert.equal(record.finished, true)
+		assert.equal(record.phase, "waiting")
+		assert.match(String(record.replyText ?? ""), /Listo, quedó hecho\./)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("a waiting session that already sent its reply still reports waiting input in the heartbeat reminder (S3)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({ sessionId: CHILD, persona: "polar", mtimeMs: NOW - 30_000 })
+		store.appendEntry(file, {
+			type: "message",
+			id: "e9",
+			parentId: "e2",
+			timestamp: new Date(NOW).toISOString(),
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_send", name: "orchestrator_send_message", arguments: {} }],
+			},
+		})
+		store.appendEntry(file, {
+			type: "message",
+			id: "e10",
+			parentId: "e9",
+			timestamp: new Date(NOW).toISOString(),
+			message: { role: "toolResult", toolCallId: "call_send", content: "ok" },
+		})
+		store.appendEntry(file, {
+			type: "message",
+			id: "e11",
+			parentId: "e10",
+			timestamp: new Date(NOW).toISOString(),
+			message: { role: "assistant", content: [{ type: "text", text: "Listo, lo entregué; espero tu confirmación." }] },
+		})
+		utimesSync(file, new Date(NOW - 30_000), new Date(NOW - 30_000))
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file, status: "running" })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_HEARTBEAT_MS: "60000", GS_MONITOR_NOTICE_MAX_RETRIES: "10" },
+		})
+		const record = readNoticeLatest(noticeLogPath(store, CHILD)) as Record<string, unknown>
+		assert.equal(record.kind, "heartbeat")
+		assert.equal(record.phase, "waiting")
+		const startEvent = { type: "before_agent_start", messageType: "user", prompt: "hola" }
+		const injected = (await harness.pi.emit("before_agent_start", startEvent, harness.ctx))[0] as
+			| { message?: { content?: string } }
+			| undefined
+		const content = String(injected?.message?.content ?? "")
+		assert.match(content, /esperando input/)
+		assert.doesNotMatch(content, /sigue trabajando/)
+		assert.doesNotMatch(content, /avanzando/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
