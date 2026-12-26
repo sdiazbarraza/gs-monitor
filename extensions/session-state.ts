@@ -112,7 +112,7 @@ export function sessionState(pi: ExtensionAPI, deps: SessionStateDeps = {}): voi
 			const rawScan = reader.scan(sessionsRoot, {
 				nowMs,
 				thresholdMs,
-				sessionIds: herdr.status === "ok" ? undefined : workspaceSessionFilterIds(scope, ctx.sessionManager?.getSessionId?.()),
+				sessionIds: workspaceSessionFilterIds(scope, ctx.sessionManager?.getSessionId?.()),
 			})
 			const applied = applyHerdrSessions({ herdr, storeScan: rawScan, nowMs, thresholdMs, activity: herdrActivity })
 			const failures = [...applied.scan.failures, ...scope.failures]
