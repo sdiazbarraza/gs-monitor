@@ -132,14 +132,18 @@ import {
 	delegationIndex,
 	delegationOf,
 	formatProgressMessage,
+	formatSessionReport,
 	progressRecordOf,
 	progressStateOf,
 	PROGRESS_MESSAGE_TYPE,
 	pruneProgressRecords,
 	publishProgressRecord,
 	readProgressRecords,
+	readProgressRepeatMs,
 	recordsFor,
 	resolveProgressRoot,
+	SESSION_REPORT_HEADER,
+	SESSION_REPORT_MESSAGE_TYPE,
 	type Delegation,
 } from "./lib/session-progress.ts"
 import {
@@ -309,6 +313,9 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 	let pending: PromptAnnouncement | undefined
 	/** One-shot deliveries of this activation: each state change and prompt announcement travels exactly once (S15/S22). */
 	const delivered = new Set<string>()
+	/** S9: the last periodic `[session-monitor]` list and when it was delivered, so it refreshes every N minutes. */
+	let lastSessionReport: { text: string; atMs: number } | undefined
+	const progressRepeatMs = readProgressRepeatMs(env)
 
 	const monitor = createMonitor<MonitorContext>({
 		key: COMMAND,
@@ -380,8 +387,12 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 					}
 					if (orchestratorSessionId === undefined) continue
 					const recipient: Delegation = delegation === undefined ? { orchestratorSessionId } : { ...delegation, orchestratorSessionId }
-					const state = progressStateOf(session, recipient, { openPrompt: openPrompts.has(session.sessionId) })
-					publishProgressRecord(progressRoot, progressRecordOf(state, recipient, nowMs))
+					const evidence = await collectNoticeEvidence(session, exec, gitEvidenceCache, nowMs)
+					const state = progressStateOf(session, recipient, {
+						openPrompt: openPrompts.has(session.sessionId),
+						...(evidence.branch === undefined ? {} : { branch: evidence.branch }),
+					})
+					publishProgressRecord(progressRoot, progressRecordOf(state, recipient, nowMs), { repeatMs: progressRepeatMs })
 				}
 			} catch (error) {
 				lines.push(degradedLine(COMMAND, errorCause(error)))
@@ -605,7 +616,8 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 			return [degradedLine(COMMAND, errorCause(error))]
 		}
 		for (const failure of reports.failures) lines.push(`${COMMAND} · no disponible: ${failure.scope}: ${failure.cause}`)
-		for (const record of recordsFor(reports, own, nowMs)) {
+		const ownRecords = recordsFor(reports, own, nowMs)
+		for (const record of ownRecords) {
 			const key = `progress:${record.sessionId}:${record.signature}`
 			if (delivered.has(key)) continue
 			const failure = send({
@@ -619,6 +631,22 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 				continue
 			}
 			delivered.add(key)
+		}
+		// S9: the periodic state report is one `[session-monitor]` message listing every session of the orchestrator
+		// with its structured fields, refreshed every repeat interval even when nothing changed.
+		if (ownRecords.length > 0) {
+			const text = formatSessionReport(ownRecords, COMMAND)
+			const due = lastSessionReport === undefined || text !== lastSessionReport.text || nowMs - lastSessionReport.atMs >= progressRepeatMs
+			if (due) {
+				const failure = send({
+					customType: SESSION_REPORT_MESSAGE_TYPE,
+					content: `${SESSION_REPORT_HEADER}\n\n${text}`,
+					display: false,
+					details: { gsMonitor: { orchestratorSessionId: own, sessions: ownRecords.map((record) => record.sessionId) } },
+				})
+				if (failure !== undefined) lines.push(degradedLine(COMMAND, failure))
+				else lastSessionReport = { text, atMs: nowMs }
+			}
 		}
 
 		let announcements
@@ -959,7 +987,7 @@ export function sessionMonitor(pi: ExtensionAPI, deps: SessionMonitorDeps = {}):
 
 	pi.registerCommand(COMMAND, {
 		description:
-			"Entrega al orquestador el reporte de avance de cada sesión (tarea, último paso y si espera una decisión, una vez por cambio de estado), mantiene un aviso PENDIENTE por cada sesión detenida pasada el umbral —con persona, sesión, worktree, tab, minutos, último paso, número de issue del worktree, rama, último commit, cantidad de cambios sin commitear y la última línea del asistente, acotado y con no disponible si una lectura falla— y lo re-inyecta al orquestador en cada turno (y al intentar cerrar el turno) con la acción obligatoria —herdr tab close <tab>, gs-tab <persona> desde su worktree, orchestrator_send_message con el trabajo pendiente, o subdividir con listado TODO y subagent_run cuando trabaja en una issue con todos sus subagentes en idle o detenidos— hasta que la sesión avanza, se relanza, se resuelve o pasa el tope de reintentos y escala al humano en dead-letter, y aplica por teclado (herdr, kitty, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
+			"Entrega al orquestador el reporte de avance de cada sesión (tarea, último paso y si espera una decisión, una vez por cambio de estado), deriva el estado inactivo/atascado de la última actividad de cada sesión en el store (no del registro de avance), mantiene un aviso PENDIENTE por cada sesión detenida pasada el umbral —con persona, sesión, worktree, tab, minutos, último paso, número de issue del worktree, rama, último commit, cantidad de cambios sin commitear y la última línea del asistente, acotado y con no disponible si una lectura falla— y lo re-inyecta al orquestador en cada turno (y al intentar cerrar el turno) con la acción obligatoria —herdr tab close <tab>, gs-tab <persona> desde su worktree, orchestrator_send_message con el trabajo pendiente, o subdividir con listado TODO y subagent_run cuando trabaja en una issue con todos sus subagentes en idle o detenidos— hasta que la sesión avanza, se relanza, se resuelve o pasa el tope de reintentos y escala al humano en dead-letter, y aplica por teclado (herdr, kitty, tmux) la respuesta a un prompt bloqueante; en pantalla solo quedan la marca del prompt pendiente de esta sesión y las líneas no disponible. Uso: /session-monitor on|off.",
 		handler: async (args, ctx) => {
 			const parsed = parseMonitorArgument(COMMAND, args)
 			if ("usage" in parsed) {

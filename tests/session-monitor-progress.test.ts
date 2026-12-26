@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import sessionMonitor from "../extensions/session-monitor.ts"
-import { PROGRESS_MESSAGE_TYPE } from "../extensions/lib/session-progress.ts"
+import { PROGRESS_MESSAGE_TYPE, SESSION_REPORT_MESSAGE_TYPE } from "../extensions/lib/session-progress.ts"
 import { PROMPT_MESSAGE_TYPE } from "../extensions/lib/prompt-watch.ts"
 import { presenceSessionHash, SESSION_SCAN_CACHE_TTL_MS } from "../extensions/lib/sessions.ts"
 import type { MonitorTimers } from "../extensions/lib/monitor.ts"
@@ -443,6 +443,12 @@ function reports(pi: ReturnType<typeof makePi>): string[] {
 
 function promptMessages(pi: ReturnType<typeof makePi>): string[] {
 	return pi.sent.filter((entry) => entry.message.customType === PROMPT_MESSAGE_TYPE).map((entry) => String(entry.message.content))
+}
+
+function sessionReports(pi: ReturnType<typeof makePi>): string[] {
+	return pi.sent
+		.filter((entry) => entry.message.customType === SESSION_REPORT_MESSAGE_TYPE)
+		.map((entry) => String(entry.message.content))
 }
 
 // ---------------------------------------------------------------- S21: the raw report leaves the session
@@ -3285,6 +3291,109 @@ test("a session that already used orchestrator_send_message in its turn does not
 			| { message?: { content?: string } }
 			| undefined
 		assert.doesNotMatch(String(injected?.message?.content ?? ""), /respuesta sin enviar/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+// ---------------------------------------------------------------- S7: periodic progress report
+
+test("the periodic state report is one [session-monitor] message with structured fields, refreshed every N minutes even unchanged (S7/S9)", async () => {
+	const store = makeStore()
+	try {
+		const file = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: ISSUE_CWD,
+			worktree: ISSUE_WORKTREE,
+			name: "arreglar el aviso",
+			openTool: "edit",
+			mtimeMs: NOW - 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: file })
+		const harness = await activate(store, {
+			extraEnv: { GS_MONITOR_PROGRESS_REPEAT_MS: "60000" },
+			exec: (calls) => gitExec(calls, { branch: "feature/issue-42-arreglo", commit: "c1", status: "" }),
+		})
+
+		const first = sessionReports(harness.pi)
+		assert.equal(first.length, 1)
+		const content = first[0] ?? ""
+		assert.match(content, /^\[session-monitor\]\n\n/)
+		assert.match(content, /session-monitor · 1 sesión/)
+		assert.match(content, /persona: polar/)
+		assert.match(content, new RegExp(`worktree: ${ISSUE_WORKTREE}`))
+		assert.match(content, /rama: feature\/issue-42-arreglo/)
+		assert.match(content, /issue: #42/)
+		assert.match(content, /tarea: «arreglar el aviso»/)
+		assert.match(content, /estado: avanzando/)
+		assert.match(content, /minutos: 1/)
+		assert.match(content, /último paso: edit/)
+		const sentReport = harness.pi.sent.find((entry) => entry.message.customType === SESSION_REPORT_MESSAGE_TYPE)
+		assert.equal(sentReport?.message.display, false)
+
+		// The state-change report still goes out once, in its own per-session format (S22).
+		assert.equal(reports(harness.pi).length, 1)
+		await harness.timers.tick()
+		assert.equal(sessionReports(harness.pi).length, 1)
+
+		// After N minutes with no change at all, the list is refreshed again with fresh minutes.
+		harness.clock.now = NOW + 60_000
+		await harness.timers.tick()
+		const after = sessionReports(harness.pi)
+		assert.equal(after.length, 2, `expected the periodic refresh, got ${JSON.stringify(after)}`)
+		assert.match(after[1] ?? "", /^\[session-monitor\]\n\n/)
+		assert.match(after[1] ?? "", /persona: polar/)
+		assert.match(after[1] ?? "", /minutos: 2/)
+		assert.match(after[1] ?? "", /estado: avanzando/)
+
+		// Between intervals it stays quiet; the next interval refreshes again.
+		harness.clock.now = NOW + 90_000
+		await harness.timers.tick()
+		assert.equal(sessionReports(harness.pi).length, 2)
+		harness.clock.now = NOW + 120_000
+		await harness.timers.tick()
+		assert.equal(sessionReports(harness.pi).length, 3)
+		assert.match(sessionReports(harness.pi)[2] ?? "", /minutos: 3/)
+	} finally {
+		rmSync(store.base, { recursive: true, force: true })
+	}
+})
+
+test("the periodic state report lists every session of the orchestrator in one message (S9)", async () => {
+	const store = makeStore()
+	try {
+		const firstFile = store.writeSession({
+			sessionId: CHILD,
+			persona: "polar",
+			cwd: WORKTREE_CWD,
+			worktree: WORKTREE_ROOT,
+			name: "tarea de polar",
+			openTool: "edit",
+			mtimeMs: NOW - 120_000,
+		})
+		const secondFile = store.writeSession({
+			sessionId: NEW_CHILD,
+			persona: "ada",
+			cwd: KORU_CWD,
+			name: "tarea de ada",
+			openTool: "bash",
+			mtimeMs: NOW - 60_000,
+		})
+		store.writeTask({ id: "t1", parentSessionId: ORCHESTRATOR, sessionPath: firstFile })
+		store.writeTask({ id: "t2", parentSessionId: ORCHESTRATOR, sessionPath: secondFile })
+		const harness = await activate(store, {
+			exec: (calls) => gitExec(calls, { branch: "feature/x", commit: "c1", status: "" }),
+		})
+
+		const reportsList = sessionReports(harness.pi)
+		assert.equal(reportsList.length, 1, `expected one message listing both sessions, got ${JSON.stringify(reportsList)}`)
+		const content = reportsList[0] ?? ""
+		assert.match(content, /session-monitor · 2 sesiones/)
+		const lines = content.split("\n").filter((line) => line.startsWith("persona: "))
+		assert.equal(lines.length, 2)
+		assert.match(lines[0] ?? "", /persona: ada · worktree: .* · rama: feature\/x · issue: no disponible · tarea: «tarea de ada» · estado: avanzando · .*minutos: 1.* · último paso: bash/)
+		assert.match(lines[1] ?? "", /persona: polar · worktree: .* · rama: feature\/x · issue: no disponible · tarea: «tarea de polar» · estado: avanzando · .*minutos: 2.* · último paso: edit/)
 	} finally {
 		rmSync(store.base, { recursive: true, force: true })
 	}
